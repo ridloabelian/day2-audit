@@ -1,0 +1,215 @@
+name: 'Day-2 Production Readiness Audit'
+description: 'Fast offline Day-2 production readiness scanner for web and AI repositories.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  target:
+    description: 'Target directory to scan'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail threshold (critical, high, medium, or none)'
+    required: false
+    default: 'critical'
+  category:
+    description: 'Optional category filter (auth-data, cost-abuse, api-safety, reliability, ops-hygiene)'
+    required: false
+    default: ''
+  ignore-rules:
+    description: 'Comma-separated list of rule IDs to ignore'
+    required: false
+    default: ''
+  exclude:
+    description: 'Comma-separated glob patterns to exclude from scanning'
+    required: false
+    default: ''
+  config:
+    description: 'Explicit path to day2-audit config file'
+    required: false
+    default: ''
+  baseline:
+    description: 'Path to baseline JSON file for ignoring known findings'
+    required: false
+    default: ''
+  markdown-file:
+    description: 'Path to write the Markdown report'
+    required: false
+    default: 'DAY2_REPORT.md'
+  sarif-file:
+    description: 'Path to write the SARIF 2.1.0 report'
+    required: false
+    default: 'day2-audit.sarif'
+  upload-sarif:
+    description: 'Upload generated SARIF report to GitHub Code Scanning (true|false)'
+    required: false
+    default: 'false'
+  comment-pr:
+    description: 'Post or update a sticky PR comment with the Markdown report (true|false)'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to setup for running day2-audit'
+    required: false
+    default: '22'
+
+outputs:
+  score:
+    description: 'Day-2 readiness score (0-100)'
+    value: ${{ steps.scan.outputs.score }}
+  grade:
+    description: 'Day-2 readiness grade (A, B, C, or F)'
+    value: ${{ steps.scan.outputs.grade }}
+  status:
+    description: 'Readiness status (PRODUCTION_READY, CAUTION, AT_RISK, CRITICAL_RISK)'
+    value: ${{ steps.scan.outputs.status }}
+  total-findings:
+    description: 'Total findings count'
+    value: ${{ steps.scan.outputs.total_findings }}
+  critical-findings:
+    description: 'Critical findings count'
+    value: ${{ steps.scan.outputs.critical_findings }}
+  markdown-file:
+    description: 'Path to generated Markdown report'
+    value: ${{ steps.scan.outputs.markdown_file }}
+  sarif-file:
+    description: 'Path to generated SARIF report'
+    value: ${{ steps.scan.outputs.sarif_file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run day2-audit scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_CATEGORY: ${{ inputs.category }}
+        INPUT_IGNORE_RULES: ${{ inputs.ignore-rules }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_MARKDOWN_FILE: ${{ inputs.markdown-file }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "$GITHUB_ACTION_PATH/dist/cli.js" ]; then
+          npm --prefix "$GITHUB_ACTION_PATH" ci --ignore-scripts
+          npm --prefix "$GITHUB_ACTION_PATH" run build
+        fi
+
+        ARGS=(
+          "scan" "$INPUT_TARGET"
+          "--json"
+          "--fail-on" "$INPUT_FAIL_ON"
+          "--markdown" "$INPUT_MARKDOWN_FILE"
+          "--sarif" "$INPUT_SARIF_FILE"
+        )
+        if [ -n "$INPUT_CATEGORY" ]; then
+          ARGS+=("--category" "$INPUT_CATEGORY")
+        fi
+        if [ -n "$INPUT_IGNORE_RULES" ]; then
+          ARGS+=("--ignore-rule" "$INPUT_IGNORE_RULES")
+        fi
+        if [ -n "$INPUT_EXCLUDE" ]; then
+          ARGS+=("--exclude" "$INPUT_EXCLUDE")
+        fi
+        if [ -n "$INPUT_CONFIG" ]; then
+          ARGS+=("--config" "$INPUT_CONFIG")
+        fi
+        if [ -n "$INPUT_BASELINE" ]; then
+          ARGS+=("--baseline" "$INPUT_BASELINE")
+        fi
+
+        JSON_OUT="$(mktemp)"
+        trap 'rm -f "$JSON_OUT"' EXIT
+
+        set +e
+        node "$GITHUB_ACTION_PATH/dist/cli.js" "${ARGS[@]}" > "$JSON_OUT"
+        SCAN_EXIT=$?
+        set -e
+
+        if [ "$SCAN_EXIT" -eq 2 ] || [ ! -s "$JSON_OUT" ]; then
+          echo "scan_exit=$SCAN_EXIT" >> "$GITHUB_OUTPUT"
+          exit "$SCAN_EXIT"
+        fi
+
+        DAY2_JSON_FILE="$JSON_OUT" node -e '
+          const fs = require("node:fs");
+          const data = JSON.parse(fs.readFileSync(process.env.DAY2_JSON_FILE, "utf8"));
+          const out = [
+            `score=${data.score}`,
+            `grade=${data.grade}`,
+            `status=${data.status}`,
+            `total_findings=${data.summary.total}`,
+            `critical_findings=${data.summary.critical}`,
+          ];
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join("\n") + "\n");
+        '
+
+        {
+          echo "markdown_file=$INPUT_MARKDOWN_FILE"
+          echo "sarif_file=$INPUT_SARIF_FILE"
+          echo "scan_exit=$SCAN_EXIT"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ -f "$INPUT_MARKDOWN_FILE" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$INPUT_MARKDOWN_FILE" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_file != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_file }}
+
+    - name: Comment on Pull Request
+      if: always() && inputs.comment-pr == 'true' && github.event_name == 'pull_request' && steps.scan.outputs.markdown_file != ''
+      uses: actions/github-script@v7
+      env:
+        DAY2_MARKDOWN_FILE: ${{ steps.scan.outputs.markdown_file }}
+      with:
+        script: |
+          const fs = require('node:fs');
+          const marker = '<!-- day2-audit-report -->';
+          const md = fs.readFileSync(process.env.DAY2_MARKDOWN_FILE, 'utf8');
+          const body = `${marker}\n${md}`;
+          const { data: comments } = await github.rest.issues.listComments({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            per_page: 100,
+          });
+          const existing = comments.find((c) => (c.body || '').includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+          }
+
+    - name: Enforce threshold exit code
+      if: always()
+      shell: bash
+      env:
+        SCAN_EXIT: ${{ steps.scan.outputs.scan_exit }}
+      run: |
+        if [ -n "$SCAN_EXIT" ] && [ "$SCAN_EXIT" != "0" ]; then
+          exit "$SCAN_EXIT"
+        fi

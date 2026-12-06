@@ -115,4 +115,18 @@ describe('CLI end-to-end', () => {
     expect(parsed.score).toBe(100);
     expect(parsed.findings).toHaveLength(0);
   });
+
+  it('provides a composite GitHub Action (action.yml) without unsafe shell input interpolation', async () => {
+    const actionYaml = await fs.readFile(path.join(ROOT_DIR, 'action.yml'), 'utf8');
+    expect(actionYaml).toContain("using: 'composite'");
+    expect(actionYaml).toContain('upload-sarif:');
+    expect(actionYaml).toContain('comment-pr:');
+    expect(actionYaml).toContain('total-findings:');
+
+    const runBlocks = [...actionYaml.matchAll(/\brun:\s*\|([\s\S]*?)(?=\n\s{4}- |\n[^\s]|$)/g)];
+    expect(runBlocks.length).toBeGreaterThanOrEqual(2);
+    for (const block of runBlocks) {
+      expect(block[1]).not.toMatch(/\$\{\{\s*inputs\./);
+    }
+  });
 });
