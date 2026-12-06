@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Command } from 'commander';
 import pc from 'picocolors';
+import { loadConfig } from './config.js';
 import { renderJsonReport } from './reporters/json.js';
 import { renderMarkdownReport } from './reporters/markdown.js';
 import { renderPromptReport } from './reporters/prompt.js';
@@ -10,6 +11,7 @@ import { renderTerminalReport } from './reporters/terminal.js';
 import { ALL_RULES } from './rules/index.js';
 import { scanRepository } from './scanner/engine.js';
 import { CATEGORY_ORDER, type CategoryId, type FailOnLevel, type ScanResult } from './types.js';
+import { TOOL_VERSION } from './version.js';
 
 const VALID_FAIL_ON = new Set<FailOnLevel>(['critical', 'high', 'medium', 'none']);
 
@@ -26,6 +28,15 @@ function shouldFail(result: ScanResult, failOn: FailOnLevel): boolean {
   }
 }
 
+function collectCommaList(value: string, prev: string[]): string[] {
+  return prev.concat(
+    value
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
 interface ScanCliOptions {
   json?: boolean;
   markdown?: string | boolean;
@@ -33,6 +44,8 @@ interface ScanCliOptions {
   failOn: string;
   category?: string;
   ignoreRule?: string;
+  config?: string | boolean;
+  exclude: string[];
 }
 
 const program = new Command();
@@ -40,7 +53,7 @@ const program = new Command();
 program
   .name('day2-audit')
   .description('Fast offline Day-2 production readiness scanner for vibe-coded web & AI repositories')
-  .version('0.1.0');
+  .version(TOOL_VERSION);
 
 program
   .command('scan', { isDefault: true })
@@ -56,9 +69,13 @@ program
   )
   .option('--category <id>', `Filter rules by category (${CATEGORY_ORDER.join('|')})`)
   .option('--ignore-rule <ids>', 'Comma-separated rule IDs to ignore')
-  .action(async (target: string, opts: ScanCliOptions) => {
-    const failOnRaw = opts.failOn.toLowerCase() as FailOnLevel;
-    if (!VALID_FAIL_ON.has(failOnRaw)) {
+  .option('--config <file>', 'Path to config file (.day2auditrc.json)')
+  .option('--no-config', 'Disable automatic config file loading')
+  .option('--exclude <patterns>', 'Comma-separated glob patterns to exclude', collectCommaList, [])
+  .action(async (target: string, opts: ScanCliOptions, command: Command) => {
+    const failOnSource = command.getOptionValueSource('failOn');
+    let failOnRaw = opts.failOn.toLowerCase() as FailOnLevel;
+    if (failOnSource === 'cli' && !VALID_FAIL_ON.has(failOnRaw)) {
       console.error(
         pc.red(`Invalid --fail-on value "${opts.failOn}". Expected critical, high, medium, or none.`),
       );
@@ -84,12 +101,25 @@ program
       ? opts.ignoreRule.split(',').map((s) => s.trim()).filter(Boolean)
       : [];
 
+    const useConfig = opts.config !== false;
+    const explicitConfigPath =
+      typeof opts.config === 'string' ? path.resolve(opts.config) : undefined;
+
     let result: ScanResult;
     try {
       result = await scanRepository(target, {
         category: categoryFilter,
         ignoreRules,
+        exclude: opts.exclude,
+        configPath: explicitConfigPath,
+        useConfig,
       });
+      if (useConfig && failOnSource !== 'cli') {
+        const { config } = await loadConfig(path.resolve(target), explicitConfigPath);
+        if (config.failOn) {
+          failOnRaw = config.failOn;
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(pc.red(`Scan failed: ${msg}`));

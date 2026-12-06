@@ -1,15 +1,28 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { loadConfig } from '../config.js';
 import { detectStack, parsePackageJson } from '../detector/stack-detector.js';
 import { ALL_RULES } from '../rules/index.js';
 import { scoreFindings } from '../scoring/scorer.js';
-import type { Finding, ScanContext, ScanOptions, ScanResult } from '../types.js';
-import { walkRepository } from './file-walker.js';
+import type {
+  Day2Config,
+  Finding,
+  ScanContext,
+  ScanOptions,
+  ScanResult,
+  Severity,
+} from '../types.js';
+import { SCHEMA_VERSION, TOOL_VERSION } from '../version.js';
+import { walkRepository, type WalkOptions } from './file-walker.js';
+import { buildInlineIgnoreIndex, isFindingSuppressed } from './inline-ignore.js';
 
-export async function buildScanContext(targetDir: string): Promise<ScanContext> {
+export async function buildScanContext(
+  targetDir: string,
+  options: WalkOptions = {},
+): Promise<ScanContext> {
   const absTarget = path.resolve(targetDir);
-  const { files, allPaths, gitTrackedEnvFiles } = await walkRepository(absTarget);
+  const { files, allPaths, gitTrackedEnvFiles } = await walkRepository(absTarget, options);
 
   const fileMap = new Map(files.map((f) => [f.relPath, f]));
   const packageJson = parsePackageJson(files);
@@ -40,11 +53,26 @@ export async function scanRepository(
     throw new Error(`Target path is not a directory: ${absTarget}`);
   }
 
-  const ctx = await buildScanContext(absTarget);
-  const ignoreSet = new Set((options.ignoreRules ?? []).map((r) => r.trim().toUpperCase()));
+  let config: Day2Config = {};
+  if (options.useConfig !== false) {
+    const loaded = await loadConfig(absTarget, options.configPath);
+    config = loaded.config;
+  }
+
+  const mergedExclude = Array.from(
+    new Set([...(config.exclude ?? []), ...(options.exclude ?? [])]),
+  );
+  const ctx = await buildScanContext(absTarget, { exclude: mergedExclude });
+
+  const ignoreSet = new Set(
+    [...(config.ignoreRules ?? []), ...(options.ignoreRules ?? [])]
+      .map((r) => r.trim().toUpperCase())
+      .filter(Boolean),
+  );
+  const effectiveCategory = options.category ?? config.category;
 
   const activeRules = ALL_RULES.filter((rule) => {
-    if (options.category && rule.category !== options.category) return false;
+    if (effectiveCategory && rule.category !== effectiveCategory) return false;
     if (ignoreSet.has(rule.id)) return false;
     return true;
   });
@@ -54,12 +82,37 @@ export async function scanRepository(
     rawFindings.push(...rule.check(ctx));
   }
 
-  const scored = scoreFindings(rawFindings);
+  const ignoreIndex = buildInlineIgnoreIndex(ctx.files);
+  const unsuppressedFindings: Finding[] = [];
+  let suppressedCount = 0;
+  for (const finding of rawFindings) {
+    if (isFindingSuppressed(finding, ignoreIndex)) {
+      suppressedCount++;
+    } else {
+      unsuppressedFindings.push(finding);
+    }
+  }
+
+  const severityOverrides: Record<string, Severity> = {
+    ...(config.severityOverrides ?? {}),
+  };
+  if (options.severityOverrides) {
+    for (const [ruleId, sev] of Object.entries(options.severityOverrides)) {
+      severityOverrides[ruleId.trim().toUpperCase()] = sev;
+    }
+  }
+
+  const normalizedFindings = unsuppressedFindings.map((finding) => {
+    const overridden = severityOverrides[finding.ruleId.toUpperCase()];
+    return overridden ? { ...finding, severity: overridden } : finding;
+  });
+
+  const scored = scoreFindings(normalizedFindings, { suppressed: suppressedCount });
   const durationMs = Math.max(1, Math.round(performance.now() - start));
 
   return {
-    schemaVersion: '0.1.0',
-    toolVersion: '0.1.0',
+    schemaVersion: SCHEMA_VERSION,
+    toolVersion: TOOL_VERSION,
     target: absTarget,
     durationMs,
     score: scored.score,

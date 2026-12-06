@@ -164,7 +164,7 @@ export const costAbuseRules: Rule[] = [
 
         if (file.ext === '.py') {
           const stripped = stripCommentsKeepLines(file.content, 'py');
-          const pyWhileRe = /^\s*while\s+True\s*:/gm;
+          const pyWhileRe = /^[ \t]*while[ \t]+True[ \t]*:/gm;
           let m: RegExpExecArray | null;
           while ((m = pyWhileRe.exec(stripped)) !== null) {
             const { body } = extractPythonIndentedBlock(stripped, m.index + m[0].length);

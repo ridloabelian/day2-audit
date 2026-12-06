@@ -59,12 +59,135 @@ const SKIP_CONTENT_FILENAMES = new Set([
   'uv.lock',
   'Pipfile.lock',
   'DAY2_REPORT.md',
+  'day2-audit.sarif',
 ]);
 
 const MAX_FILE_BYTES = 1024 * 1024; // 1 MB
 
 function toPosix(p: string): string {
   return p.split(path.sep).join('/');
+}
+
+function escapeRegexChar(ch: string): string {
+  return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function globToRegexSource(glob: string): string {
+  let out = '';
+  let i = 0;
+  while (i < glob.length) {
+    const ch = glob[i]!;
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        if (glob[i + 2] === '/') {
+          out += '(?:.+/)?';
+          i += 3;
+          continue;
+        }
+        out += '.*';
+        i += 2;
+        continue;
+      }
+      out += '[^/]*';
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      out += '[^/]';
+      i++;
+      continue;
+    }
+    out += escapeRegexChar(ch);
+    i++;
+  }
+  return out;
+}
+
+interface CompiledExclude {
+  raw: string;
+  hasSlash: boolean;
+  hasGlob: boolean;
+  fullRegex: RegExp;
+  subtreePrefixRegex?: RegExp;
+}
+
+function compileExcludePattern(rawPattern: string): CompiledExclude | null {
+  const normalized = rawPattern
+    .replace(/\\/g, '/')
+    .trim()
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/+$/, '');
+  if (!normalized) return null;
+
+  const hasSlash = normalized.includes('/');
+  const hasGlob = /[*?]/.test(normalized);
+  const fullRegex = new RegExp(`^${globToRegexSource(normalized)}$`);
+
+  let subtreePrefixRegex: RegExp | undefined;
+  if (hasSlash && normalized.endsWith('/**')) {
+    const prefix = normalized.slice(0, -3);
+    if (prefix) {
+      subtreePrefixRegex = new RegExp(`^${globToRegexSource(prefix)}$`);
+    }
+  }
+
+  return {
+    raw: normalized,
+    hasSlash,
+    hasGlob,
+    fullRegex,
+    subtreePrefixRegex,
+  };
+}
+
+export class ExcludeMatcher {
+  private readonly patterns: CompiledExclude[];
+
+  constructor(excludePatterns: string[] = []) {
+    this.patterns = excludePatterns
+      .map(compileExcludePattern)
+      .filter((p): p is CompiledExclude => p !== null);
+  }
+
+  isDirectoryExcluded(relDirPath: string, dirName: string): boolean {
+    if (this.patterns.length === 0) return false;
+    for (const pat of this.patterns) {
+      if (!pat.hasSlash) {
+        if (!pat.hasGlob && dirName === pat.raw) return true;
+        if (pat.hasGlob && !pat.raw.includes('.') && pat.fullRegex.test(dirName)) {
+          return true;
+        }
+        continue;
+      }
+
+      if (!pat.hasGlob) {
+        if (relDirPath === pat.raw || relDirPath.startsWith(`${pat.raw}/`)) {
+          return true;
+        }
+      } else if (pat.subtreePrefixRegex?.test(relDirPath)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isFileExcluded(relPath: string): boolean {
+    if (this.patterns.length === 0) return false;
+    const segments = relPath.split('/');
+    const basename = segments[segments.length - 1] ?? relPath;
+
+    for (const pat of this.patterns) {
+      if (!pat.hasSlash) {
+        if (pat.fullRegex.test(basename)) return true;
+        if (segments.some((seg) => pat.fullRegex.test(seg))) return true;
+        continue;
+      }
+
+      if (pat.fullRegex.test(relPath)) return true;
+      if (!pat.hasGlob && relPath.startsWith(`${pat.raw}/`)) return true;
+    }
+    return false;
+  }
 }
 
 function isTestPath(relPath: string): boolean {
@@ -88,6 +211,10 @@ export interface WalkResult {
   files: ScannedFile[];
   allPaths: string[];
   gitTrackedEnvFiles: string[];
+}
+
+export interface WalkOptions {
+  exclude?: string[];
 }
 
 export function detectGitTrackedEnvFiles(targetDir: string): string[] {
@@ -123,9 +250,13 @@ export function detectGitTrackedEnvFiles(targetDir: string): string[] {
   }
 }
 
-export async function walkRepository(targetDir: string): Promise<WalkResult> {
+export async function walkRepository(
+  targetDir: string,
+  options: WalkOptions = {},
+): Promise<WalkResult> {
   const files: ScannedFile[] = [];
   const allPaths: string[] = [];
+  const matcher = new ExcludeMatcher(options.exclude);
 
   async function walk(currentDir: string, depth: number): Promise<void> {
     let entries;
@@ -144,11 +275,13 @@ export async function walkRepository(targetDir: string): Promise<WalkResult> {
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
         if (depth === 0 && SKIP_TOP_LEVEL_DIRS.has(entry.name)) continue;
+        if (matcher.isDirectoryExcluded(relPath, entry.name)) continue;
         await walk(absPath, depth + 1);
         continue;
       }
 
       if (!entry.isFile()) continue;
+      if (matcher.isFileExcluded(relPath)) continue;
 
       allPaths.push(relPath);
 
@@ -181,7 +314,9 @@ export async function walkRepository(targetDir: string): Promise<WalkResult> {
   }
 
   await walk(targetDir, 0);
-  const gitTrackedEnvFiles = detectGitTrackedEnvFiles(targetDir);
+  const gitTrackedEnvFiles = detectGitTrackedEnvFiles(targetDir).filter(
+    (rel) => !matcher.isFileExcluded(rel),
+  );
 
   return { files, allPaths, gitTrackedEnvFiles };
 }

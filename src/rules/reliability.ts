@@ -233,7 +233,7 @@ export const reliabilityRules: Rule[] = [
 
         if (file.ext === '.py') {
           const stripped = stripCommentsKeepLines(file.content, 'py');
-          const emptyExceptRe = /^\s*except(?:\s+[^:\n]+)?:\s*\n\s*pass\b/gm;
+          const emptyExceptRe = /^[ \t]*except(?:\s+[^:\n]+)?:\s*\n[ \t]*pass\b/gm;
           let m: RegExpExecArray | null;
           while ((m = emptyExceptRe.exec(stripped)) !== null) {
             const line = offsetToLine(stripped, m.index);

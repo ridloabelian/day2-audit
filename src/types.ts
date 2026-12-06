@@ -81,6 +81,7 @@ export interface Finding {
   message: string;
   snippet?: string;
   remediation: string;
+  fingerprint?: string;
 }
 
 export interface Rule {
@@ -106,6 +107,8 @@ export interface ScanSummary {
   critical: number;
   high: number;
   medium: number;
+  suppressed?: number;
+  baselined?: number;
   byCategory: Record<CategoryId, CategorySummary>;
 }
 
@@ -118,8 +121,8 @@ export type ReadinessStatus =
   | 'CRITICAL_RISK';
 
 export interface ScanResult {
-  schemaVersion: '0.1.0';
-  toolVersion: '0.1.0';
+  schemaVersion: string;
+  toolVersion: string;
   target: string;
   durationMs: number;
   score: number;
@@ -130,7 +133,21 @@ export interface ScanResult {
   findings: Finding[];
 }
 
+export interface Day2Config {
+  ignoreRules?: string[];
+  exclude?: string[];
+  severityOverrides?: Record<string, Severity>;
+  failOn?: FailOnLevel;
+  category?: CategoryId;
+  baseline?: string;
+}
+
 export interface ScanOptions {
   category?: CategoryId;
   ignoreRules?: string[];
+  exclude?: string[];
+  severityOverrides?: Record<string, Severity>;
+  configPath?: string;
+  useConfig?: boolean;
+  baselinePath?: string;
 }

@@ -59,7 +59,15 @@ function computeRuleCappedDeduction(findings: Finding[]): number {
   return deduction;
 }
 
-export function scoreFindings(rawFindings: Finding[]): {
+export interface ScoreMeta {
+  suppressed?: number;
+  baselined?: number;
+}
+
+export function scoreFindings(
+  rawFindings: Finding[],
+  meta: ScoreMeta = {},
+): {
   findings: Finding[];
   score: number;
   grade: Grade;
@@ -105,6 +113,8 @@ export function scoreFindings(rawFindings: Finding[]): {
     critical: findings.filter((f) => f.severity === 'CRITICAL').length,
     high: findings.filter((f) => f.severity === 'HIGH').length,
     medium: findings.filter((f) => f.severity === 'MEDIUM').length,
+    suppressed: meta.suppressed ?? 0,
+    baselined: meta.baselined ?? 0,
     byCategory,
   };
 
