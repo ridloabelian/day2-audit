@@ -106,4 +106,30 @@ describe('Ops & Dependency Hygiene rules', () => {
       },
     );
   });
+
+  it('DAY2-OPS-004 flags root containers and :latest/unpinned base images while allowing multi-stage pinned builds', async () => {
+    await withTempRepo(
+      {
+        Dockerfile: [
+          'FROM node:latest AS builder',
+          'WORKDIR /app',
+          'FROM alpine',
+          'CMD ["sh"]',
+        ].join('\n'),
+        'Dockerfile.prod': [
+          'FROM node:22.12.0-alpine AS builder',
+          'WORKDIR /app',
+          'FROM builder AS runner',
+          'USER node',
+          'CMD ["node", "dist/cli.js"]',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-OPS-004', ctx);
+        expect(findings).toHaveLength(3);
+        expect(findings.every((f) => f.file === 'Dockerfile')).toBe(true);
+      },
+    );
+  });
 });

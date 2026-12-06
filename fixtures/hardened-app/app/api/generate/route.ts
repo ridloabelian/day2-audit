@@ -25,7 +25,10 @@ export async function POST(req: Request) {
     return Response.json({ error: 'Too Many Requests' }, { status: 429 });
   }
 
-  const body = (await req.json()) as { prompt: string };
+  const body = (await req.json()) as { prompt?: unknown };
+  if (!body || typeof body.prompt !== 'string' || body.prompt.trim().length === 0) {
+    return Response.json({ error: 'Invalid prompt' }, { status: 400 });
+  }
   const internalUrl = process.env.INTERNAL_API_URL;
   if (!internalUrl) {
     return Response.json({ error: 'Missing INTERNAL_API_URL' }, { status: 500 });

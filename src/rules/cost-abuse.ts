@@ -7,6 +7,7 @@ import {
   getWorkerEntries,
   offsetToLine,
   stripCommentsKeepLines,
+  stripStringsAndRegexesKeepLines,
 } from '../scanner/code-analyzer.js';
 import { CATEGORIES, type Finding, type Rule, type ScanContext } from '../types.js';
 
@@ -272,6 +273,141 @@ export const costAbuseRules: Rule[] = [
               snippet: getLineSnippet(file.lines, line),
               remediation: 'Use a bounded loop (`for (let step = 0; step < MAX_STEPS; step++)`) and check `AbortSignal` before each iteration.',
             });
+          }
+        }
+      }
+
+      return findings;
+    },
+  },
+  {
+    id: 'DAY2-COST-004',
+    title: 'Outbound HTTP Call Missing Timeout',
+    category: CATEGORY,
+    severity: 'HIGH',
+    description:
+      'Outbound fetch, axios, requests, or httpx calls without an explicit timeout or AbortSignal can hang worker threads indefinitely.',
+    check(ctx: ScanContext): Finding[] {
+      const findings: Finding[] = [];
+      const seen = new Set<string>();
+
+      const pushFinding = (
+        fileRel: string,
+        lines: string[],
+        line: number,
+        callee: string,
+        remediation: string,
+      ): void => {
+        const key = `${fileRel}:${line}:${callee}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        findings.push({
+          ruleId: 'DAY2-COST-004',
+          title: 'Outbound HTTP Call Missing Timeout',
+          category: CATEGORY,
+          categoryLabel: CATEGORY_LABEL,
+          severity: 'HIGH',
+          file: fileRel,
+          line,
+          message: `Outbound HTTP call "${callee}" does not specify a timeout or AbortSignal.`,
+          snippet: getLineSnippet(lines, line),
+          remediation,
+        });
+      };
+
+      for (const file of ctx.files) {
+        if (file.isTest) continue;
+
+        if (file.ext === '.py') {
+          const stripped = stripStringsAndRegexesKeepLines(file.content, 'py');
+          for (const call of extractCallExpressions(
+            stripped,
+            /\brequests\.(?:get|post|put|patch|delete|request|head)\s*\(/,
+          )) {
+            if (!/\btimeout\s*=/.test(call.argsText)) {
+              pushFinding(
+                file.relPath,
+                file.lines,
+                call.startLine,
+                call.callee,
+                `Pass an explicit timeout to ${call.callee}(..., timeout=10).`,
+              );
+            }
+          }
+
+          const httpxClientTimeout = extractCallExpressions(
+            stripped,
+            /\bhttpx\.(?:Async)?Client\s*\(/,
+          ).some((c) => /\btimeout\s*=/.test(c.argsText));
+
+          if (!httpxClientTimeout) {
+            for (const call of extractCallExpressions(
+              stripped,
+              /\bhttpx\.(?:get|post|put|patch|delete|request|head)\s*\(/,
+            )) {
+              if (!/\btimeout\s*=/.test(call.argsText)) {
+                pushFinding(
+                  file.relPath,
+                  file.lines,
+                  call.startLine,
+                  call.callee,
+                  `Pass an explicit timeout to ${call.callee}(..., timeout=10.0).`,
+                );
+              }
+            }
+          }
+          continue;
+        }
+
+        if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].includes(file.ext)) {
+          continue;
+        }
+
+        const stripped = stripStringsAndRegexesKeepLines(file.content, 'js');
+
+        // Standalone fetch(...) calls
+        for (const call of extractCallExpressions(stripped, /\bfetch\s*\(/)) {
+          if (call.argsText.trim() === '') continue;
+          let back = call.startIndex - 1;
+          while (back >= 0 && /\s/.test(stripped[back]!)) back--;
+          if (back >= 0 && stripped[back] === '.') continue;
+
+          const beforeText = stripped.slice(Math.max(0, call.startIndex - 32), call.startIndex);
+          if (/\b(?:async|function)\s+$/.test(beforeText)) continue;
+          if (/^\s*(?::[^{;=\n]+)?\{/.test(stripped.slice(call.endIndex))) continue;
+
+          if (!/\b(?:signal|AbortSignal|timeout)\b|AbortController/.test(call.argsText)) {
+            pushFinding(
+              file.relPath,
+              file.lines,
+              call.startLine,
+              'fetch',
+              'Pass `{ signal: AbortSignal.timeout(10_000) }` to `fetch()` so upstream stalls fail fast.',
+            );
+          }
+        }
+
+        // axios calls
+        const axiosClientHasTimeout =
+          /\baxios\.defaults\.timeout\s*=/.test(stripped) ||
+          extractCallExpressions(stripped, /\baxios\.create\s*\(/).some((c) =>
+            /\btimeout\s*:/.test(c.argsText),
+          );
+
+        if (!axiosClientHasTimeout) {
+          for (const call of extractCallExpressions(
+            stripped,
+            /\baxios(?:\.(?:get|post|put|patch|delete|request|head))?\s*\(/,
+          )) {
+            if (!/\b(?:timeout|signal|AbortSignal)\b/.test(call.argsText)) {
+              pushFinding(
+                file.relPath,
+                file.lines,
+                call.startLine,
+                call.callee,
+                `Configure \`{ timeout: 10_000 }\` or \`signal: AbortSignal.timeout(10_000)\` on ${call.callee}().`,
+              );
+            }
           }
         }
       }

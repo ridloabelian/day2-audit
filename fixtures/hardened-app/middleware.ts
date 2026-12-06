@@ -13,5 +13,8 @@ export async function middleware(req: Request) {
   const res = new Response(null, { status: 200 });
   const allowedOrigin = process.env.ALLOWED_ORIGIN ?? 'https://app.example.com';
   res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+  res.headers.set('X-Content-Type-Options', 'nosniff');
+  res.headers.set('X-Frame-Options', 'DENY');
+  res.headers.set('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
   return res;
 }

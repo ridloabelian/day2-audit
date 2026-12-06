@@ -1,3 +1,4 @@
+import { getAllPackageDeps } from '../detector/stack-detector.js';
 import {
   extractHttpRoutes,
   extractServerActions,
@@ -413,6 +414,69 @@ export const authDataRules: Rule[] = [
       }
 
       return findings;
+    },
+  },
+  {
+    id: 'DAY2-AUTH-004',
+    title: 'Missing HTTP Security Headers',
+    category: CATEGORY,
+    severity: 'HIGH',
+    description:
+      'Web applications and HTTP APIs should set defensive security headers (helmet, CSP, HSTS, X-Frame-Options, X-Content-Type-Options).',
+    check(ctx: ScanContext): Finding[] {
+      const stacks = new Set(ctx.stack.stacks);
+      const isWebOrApi =
+        stacks.has('nextjs') || stacks.has('node-api') || stacks.has('python-fastapi');
+      if (!isWebOrApi) return [];
+
+      const pkgs =
+        ctx.packageJsons.length > 0
+          ? ctx.packageJsons
+          : ctx.packageJson
+            ? [ctx.packageJson]
+            : [];
+      const hasHelmetDep = pkgs.some((pkg) => {
+        const deps = getAllPackageDeps(pkg);
+        return Boolean(deps['helmet'] || deps['@fastify/helmet']);
+      });
+      if (hasHelmetDep) return [];
+
+      const securityHeaderRe =
+        /\b(?:helmet|secureHeaders|Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|X-Content-Type-Options|Referrer-Policy|Permissions-Policy|SecurityMiddleware)\b/i;
+
+      const hasSecurityHeaders = ctx.files.some((file) => {
+        if (file.isTest) return false;
+        if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py'].includes(file.ext)) {
+          return false;
+        }
+        const lang = file.ext === '.py' ? 'py' : 'js';
+        return securityHeaderRe.test(stripCommentsKeepLines(file.content, lang));
+      });
+
+      if (hasSecurityHeaders) return [];
+
+      const anchor =
+        ctx.files.find((f) => /(?:^|\/)next\.config\./.test(f.relPath))?.relPath ??
+        ctx.files.find((f) => /(?:^|\/)(?:src\/)?middleware\.[jt]s$/.test(f.relPath))?.relPath ??
+        ctx.packageJson?.raw.relPath ??
+        ctx.files[0]?.relPath ??
+        'package.json';
+
+      return [
+        {
+          ruleId: 'DAY2-AUTH-004',
+          title: 'Missing HTTP Security Headers',
+          category: CATEGORY,
+          categoryLabel: CATEGORY_LABEL,
+          severity: 'HIGH',
+          file: anchor,
+          line: 1,
+          message:
+            'No HTTP security headers (helmet, CSP, HSTS, X-Frame-Options, or X-Content-Type-Options) configured.',
+          remediation:
+            'Configure security headers in middleware/next.config.ts (X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Strict-Transport-Security) or install `helmet`.',
+        },
+      ];
     },
   },
 ];

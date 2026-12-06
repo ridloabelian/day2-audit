@@ -30,17 +30,18 @@ async function runCli(
 }
 
 describe('CLI end-to-end', () => {
-  it('triggers all 15 rules on fixtures/vulnerable-vibe-app and reports score/duration in --json', async () => {
+  it('triggers all 20 rules on fixtures/vulnerable-vibe-app and reports score/duration in --json', async () => {
     const res = await runCli(['scan', 'fixtures/vulnerable-vibe-app', '--json']);
     expect(res.exitCode).toBe(0);
 
     const parsed = JSON.parse(res.stdout) as ScanResult;
     const detectedRuleIds = new Set(parsed.findings.map((f) => f.ruleId));
 
+    expect(ALL_RULES).toHaveLength(20);
     for (const rule of ALL_RULES) {
       expect(detectedRuleIds.has(rule.id)).toBe(true);
     }
-    expect(detectedRuleIds.size).toBe(15);
+    expect(detectedRuleIds.size).toBe(ALL_RULES.length);
     expect(parsed.score).toBeLessThan(20);
     expect(parsed.grade).toBe('F');
     expect(parsed.durationMs).toBeLessThan(2000);

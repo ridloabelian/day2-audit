@@ -103,4 +103,42 @@ describe('Reliability & Resilience rules', () => {
       },
     );
   });
+
+  it('DAY2-REL-004 flags error stack trace leaked in HTTP responses while allowing server logs and dev guards', async () => {
+    await withTempRepo(
+      {
+        'app/api/fail/route.ts': [
+          'export async function POST() {',
+          '  try {',
+          '    throw new Error("boom");',
+          '  } catch (err) {',
+          '    const e = err as Error;',
+          '    console.error(e.stack);',
+          '    return Response.json({ error: e.message, stack: e.stack }, { status: 500 });',
+          '  }',
+          '}',
+        ].join('\n'),
+        'app/api/safe/route.ts': [
+          'export async function POST() {',
+          '  try {',
+          '    throw new Error("boom");',
+          '  } catch (err) {',
+          '    const e = err as Error;',
+          '    console.error(e.stack);',
+          '    return Response.json({',
+          '      error: process.env.NODE_ENV === "development" ? e.stack : "Internal error",',
+          '    }, { status: 500 });',
+          '  }',
+          '}',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-REL-004', ctx);
+        expect(findings).toHaveLength(1);
+        expect(findings[0]?.file).toBe('app/api/fail/route.ts');
+        expect(findings[0]?.line).toBe(7);
+      },
+    );
+  });
 });

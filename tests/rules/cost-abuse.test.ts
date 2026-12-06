@@ -141,4 +141,41 @@ describe('Cost & Abuse Protection rules', () => {
       },
     );
   });
+
+  it('DAY2-COST-004 flags outbound fetch/axios/requests calls missing timeout and passes guarded ones', async () => {
+    await withTempRepo(
+      {
+        'src/http.ts': [
+          'export async function badFetch() { return fetch("https://api.example.com/a"); }',
+          'export async function goodFetch() {',
+          '  return fetch("https://api.example.com/b", { signal: AbortSignal.timeout(5000) });',
+          '}',
+          'export async function badAxios(axios: any) { return axios.post("https://api.example.com/c", {}); }',
+          'export async function goodAxios(axios: any) {',
+          '  return axios.post("https://api.example.com/d", {}, { timeout: 3000 });',
+          '}',
+        ].join('\n'),
+        'src/worker.ts': [
+          'export default {',
+          '  async fetch(req: Request) { return new Response("ok"); },',
+          '};',
+        ].join('\n'),
+        'client.py': [
+          'import requests',
+          'requests.get("https://api.example.com/py")',
+          'requests.get("https://api.example.com/py", timeout=5)',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-COST-004', ctx);
+        expect(findings).toHaveLength(3);
+        expect(findings.map((f) => `${f.file}:${f.line}`).sort()).toEqual([
+          'client.py:2',
+          'src/http.ts:1',
+          'src/http.ts:5',
+        ]);
+      },
+    );
+  });
 });

@@ -238,6 +238,7 @@ describe('Config loader, --exclude globs, and inline ignore directives', () => {
         Dockerfile: [
           '# day2-audit-ignore-file DAY2-REL-001',
           'FROM node:22-alpine',
+          'USER node',
           'CMD ["node", "index.js"]',
         ].join('\n'),
       },

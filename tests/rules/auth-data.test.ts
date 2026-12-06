@@ -201,4 +201,32 @@ describe('Auth & Data Exposure rules', () => {
       },
     );
   });
+
+  it('DAY2-AUTH-004 flags web/API stacks missing HTTP security headers and passes with helmet or headers', async () => {
+    await withTempRepo(
+      {
+        'package.json': JSON.stringify({ dependencies: { express: '^4.21.0' } }),
+        'src/server.ts': 'import express from "express";\nconst app = express();\n',
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-AUTH-004', ctx);
+        expect(findings).toHaveLength(1);
+        expect(findings[0]?.ruleId).toBe('DAY2-AUTH-004');
+      },
+    );
+
+    await withTempRepo(
+      {
+        'package.json': JSON.stringify({
+          dependencies: { express: '^4.21.0', helmet: '^8.0.0' },
+        }),
+        'src/server.ts': 'import express from "express";\nimport helmet from "helmet";\nconst app = express();\napp.use(helmet());\n',
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        expect(runRule('DAY2-AUTH-004', ctx)).toHaveLength(0);
+      },
+    );
+  });
 });

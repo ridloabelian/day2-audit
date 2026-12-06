@@ -313,4 +313,117 @@ export const opsHygieneRules: Rule[] = [
       return findings;
     },
   },
+  {
+    id: 'DAY2-OPS-004',
+    title: 'Container Running as Root or Unpinned :latest Base Image',
+    category: CATEGORY,
+    severity: 'MEDIUM',
+    description:
+      'Dockerfiles should pin base images to explicit tags/digests (avoid :latest) and run the final container stage as a non-root USER.',
+    check(ctx: ScanContext): Finding[] {
+      const findings: Finding[] = [];
+      const dockerfiles = ctx.files.filter(
+        (f) => !f.isTest && /(?:^|\/)Dockerfile(?:\.[^/]+)?$/.test(f.relPath),
+      );
+
+      for (const df of dockerfiles) {
+        const aliases = new Set<string>();
+        let hasFrom = false;
+        let lastUser: string | null = null;
+        let lastUserLine = 1;
+
+        for (let idx = 0; idx < df.lines.length; idx++) {
+          const lineNo = idx + 1;
+          const rawLine = df.lines[idx] ?? '';
+          const trimmed = rawLine.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+
+          const fromMatch = /^FROM\s+(.+)$/i.exec(trimmed);
+          if (fromMatch) {
+            hasFrom = true;
+            lastUser = null;
+            const tokens = fromMatch[1]!.split(/\s+/).filter(Boolean);
+            let cursor = 0;
+            while (cursor < tokens.length && tokens[cursor]!.startsWith('--')) {
+              cursor++;
+            }
+            const image = tokens[cursor];
+            if (image) {
+              const lowerImg = image.toLowerCase();
+              const isStageAlias = aliases.has(lowerImg);
+              const isScratch = lowerImg === 'scratch';
+              const isArgVar = image.startsWith('$');
+
+              if (!isScratch && !isStageAlias && !isArgVar) {
+                const hasDigest = image.includes('@sha256:');
+                const usesLatestTag = /:latest$/i.test(image);
+                // Ignore port numbers on registry host (e.g. localhost:5000/img) by inspecting last segment
+                const lastSegment = image.split('/').pop() ?? image;
+                const hasExplicitTag = lastSegment.includes(':');
+
+                if (!hasDigest && (usesLatestTag || !hasExplicitTag)) {
+                  findings.push({
+                    ruleId: 'DAY2-OPS-004',
+                    title: 'Container Running as Root or Unpinned :latest Base Image',
+                    category: CATEGORY,
+                    categoryLabel: CATEGORY_LABEL,
+                    severity: 'MEDIUM',
+                    file: df.relPath,
+                    line: lineNo,
+                    message: `Base image "${image}" is unpinned or uses mutable ":latest" tag.`,
+                    snippet: getLineSnippet(df.lines, lineNo),
+                    remediation:
+                      'Pin base image to an explicit version tag or immutable digest (e.g., `FROM node:22.12.0-alpine`).',
+                  });
+                }
+              }
+
+              const asIdx = tokens.findIndex(
+                (t, ti) => ti > cursor && t.toUpperCase() === 'AS',
+              );
+              if (asIdx !== -1 && tokens[asIdx + 1]) {
+                aliases.add(tokens[asIdx + 1]!.toLowerCase());
+              }
+            }
+            continue;
+          }
+
+          const userMatch = /^USER\s+([^\s#]+)/i.exec(trimmed);
+          if (userMatch) {
+            lastUser = userMatch[1]!.trim();
+            lastUserLine = lineNo;
+          }
+        }
+
+        if (hasFrom) {
+          const normalizedUser = lastUser?.toLowerCase();
+          const isRoot =
+            !normalizedUser ||
+            normalizedUser === 'root' ||
+            normalizedUser === '0' ||
+            normalizedUser.startsWith('root:') ||
+            normalizedUser.startsWith('0:');
+
+          if (isRoot) {
+            const line = lastUser ? lastUserLine : 1;
+            findings.push({
+              ruleId: 'DAY2-OPS-004',
+              title: 'Container Running as Root or Unpinned :latest Base Image',
+              category: CATEGORY,
+              categoryLabel: CATEGORY_LABEL,
+              severity: 'MEDIUM',
+              file: df.relPath,
+              line,
+              message: `${df.relPath} runs the final container stage as root; configure a non-root USER.`,
+              snippet: getLineSnippet(df.lines, line),
+              remediation:
+                'Switch to a non-root user before CMD/ENTRYPOINT (e.g., `USER node` or `RUN adduser -D appuser && USER appuser`).',
+            });
+          }
+        }
+      }
+
+      return findings;
+    },
+  },
 ];

@@ -1,4 +1,5 @@
 import {
+  extractCallExpressions,
   extractHttpRoutes,
   getLineSnippet,
   getWorkerEntries,
@@ -334,6 +335,96 @@ export const reliabilityRules: Rule[] = [
           remediation:
             "Register top-level process handlers:\nprocess.on('unhandledRejection', (err) => { console.error('Unhandled rejection', err); process.exit(1); });",
         });
+      }
+
+      return findings;
+    },
+  },
+  {
+    id: 'DAY2-REL-004',
+    title: 'Error Stack Trace Exposed in HTTP Response',
+    category: CATEGORY,
+    severity: 'HIGH',
+    description:
+      'Returning raw error stack traces or tracebacks in HTTP responses leaks internal paths, dependencies, and implementation details.',
+    check(ctx: ScanContext): Finding[] {
+      const findings: Finding[] = [];
+      const seen = new Set<string>();
+
+      const jsResponseCallRe =
+        /\b(?:Response\.json|NextResponse\.json|new\s+Response|res\.json|res\.send|reply\.send|c\.json)\s*\(/;
+      const pyResponseCallRe = /\b(?:JSONResponse|HTTPException)\s*\(/;
+      const jsStackRe = /\b(?:err|error|e|ex|exc|exception)\s*\.\s*stack\b/;
+      const pyTracebackRe = /\btraceback\.format_exc\s*\(/;
+      const devGuardRe = /\b(?:NODE_ENV|isDev|isDevelopment|DEBUG|ENVIRONMENT)\b/;
+
+      for (const file of ctx.files) {
+        if (file.isTest) continue;
+
+        if (file.ext === '.py') {
+          const stripped = stripCommentsKeepLines(file.content, 'py');
+          if (!pyResponseCallRe.test(stripped)) continue;
+
+          for (const call of extractCallExpressions(stripped, pyResponseCallRe)) {
+            const match = pyTracebackRe.exec(call.argsText);
+            if (!match || devGuardRe.test(call.argsText)) continue;
+            const line = offsetToLine(stripped, call.startIndex + match.index);
+            const key = `${file.relPath}:${line}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            findings.push({
+              ruleId: 'DAY2-REL-004',
+              title: 'Error Stack Trace Exposed in HTTP Response',
+              category: CATEGORY,
+              categoryLabel: CATEGORY_LABEL,
+              severity: 'HIGH',
+              file: file.relPath,
+              line,
+              message: 'HTTP response exposes Python `traceback.format_exc()` to API callers.',
+              snippet: getLineSnippet(file.lines, line),
+              remediation:
+                'Log the full traceback server-side and return a generic error message with a correlation ID in the HTTP response.',
+            });
+          }
+          continue;
+        }
+
+        if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].includes(file.ext)) {
+          continue;
+        }
+
+        const stripped = stripCommentsKeepLines(file.content, 'js');
+        if (!jsResponseCallRe.test(stripped)) continue;
+
+        for (const call of extractCallExpressions(stripped, jsResponseCallRe)) {
+          const match = jsStackRe.exec(call.argsText);
+          if (!match) continue;
+
+          // Check enclosing context window for NODE_ENV / DEBUG guard
+          const contextStart = Math.max(0, call.startIndex - 160);
+          const contextSlice = stripped.slice(contextStart, call.endIndex);
+          if (devGuardRe.test(contextSlice)) continue;
+
+          const line = offsetToLine(stripped, call.startIndex + match.index);
+          const key = `${file.relPath}:${line}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          findings.push({
+            ruleId: 'DAY2-REL-004',
+            title: 'Error Stack Trace Exposed in HTTP Response',
+            category: CATEGORY,
+            categoryLabel: CATEGORY_LABEL,
+            severity: 'HIGH',
+            file: file.relPath,
+            line,
+            message: 'HTTP response returns raw error `.stack` trace to clients.',
+            snippet: getLineSnippet(file.lines, line),
+            remediation:
+              'Log `err.stack` on the server via structured logging and return `{ error: "Internal Server Error" }` to HTTP clients.',
+          });
+        }
       }
 
       return findings;

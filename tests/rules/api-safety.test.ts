@@ -101,4 +101,38 @@ describe('API & Webhook Safety rules', () => {
       },
     );
   });
+
+  it('DAY2-API-004 flags mutating routes parsing req.json() without validation and passes Zod-validated routes', async () => {
+    await withTempRepo(
+      {
+        'app/api/items/route.ts': [
+          'export async function POST(req: Request) {',
+          '  const body = await req.json();',
+          '  return Response.json({ item: body.name });',
+          '}',
+        ].join('\n'),
+        'app/api/safe/route.ts': [
+          'import { z } from "zod";',
+          'const BodySchema = z.object({ name: z.string() });',
+          'export async function POST(req: Request) {',
+          '  const parsed = BodySchema.safeParse(await req.json());',
+          '  if (!parsed.success) return Response.json({ error: "Bad request" }, { status: 400 });',
+          '  return Response.json({ item: parsed.data.name });',
+          '}',
+        ].join('\n'),
+        'app/api/webhooks/stripe/route.ts': [
+          'export async function POST(req: Request) {',
+          '  const body = await req.json();',
+          '  return Response.json(body);',
+          '}',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-API-004', ctx);
+        expect(findings).toHaveLength(1);
+        expect(findings[0]?.file).toBe('app/api/items/route.ts');
+      },
+    );
+  });
 });

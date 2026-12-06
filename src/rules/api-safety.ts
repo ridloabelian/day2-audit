@@ -194,4 +194,58 @@ export const apiSafetyRules: Rule[] = [
       return findings;
     },
   },
+  {
+    id: 'DAY2-API-004',
+    title: 'Unvalidated Request Body in Mutating API Route',
+    category: CATEGORY,
+    severity: 'HIGH',
+    description:
+      'Mutating API endpoints parse JSON/form request payloads without runtime schema or type validation before using fields.',
+    check(ctx: ScanContext): Finding[] {
+      const findings: Finding[] = [];
+      const workerEntries = getWorkerEntries(ctx);
+      const readsBodyRe =
+        /\b(?:req|request|c\.req)\.(?:json|formData)\s*\(|\breq\.body\b|\brequest\.(?:json|form)\s*\(/;
+      const validationRe =
+        /(?<!\bJSON\.)\b(?:safeParse|safeParseAsync|parseAsync|parseSync|validate|validateSync|isValid|zod|valibot|yup|joi|ajv|superstruct|arktype|zValidator|BaseModel|Schema|Body)\b|\b[a-zA-Z0-9_$]*[Ss]chema\.(?:parse|safeParse)\b|\btypeof\s+[a-zA-Z0-9_$.]+\s*[!=]==?\s*['"]|\bstatus\s*:\s*(?:400|422)\b|\bstatus\s*\(\s*(?:400|422)\s*\)/;
+
+      for (const file of ctx.files) {
+        if (file.isTest) continue;
+        const routes = extractHttpRoutes(file, workerEntries.has(file.relPath));
+        if (routes.length === 0) continue;
+
+        const isWebhookFile = /webhooks?/i.test(file.relPath);
+
+        for (const route of routes) {
+          const isMutating =
+            route.method === 'POST' ||
+            route.method === 'PUT' ||
+            route.method === 'PATCH' ||
+            route.method === 'DELETE' ||
+            (route.method === 'ALL' && route.framework === 'nextjs-pages');
+          if (!isMutating) continue;
+          if (isWebhookFile || /webhooks?/i.test(route.routePath)) continue;
+
+          if (!readsBodyRe.test(route.handlerBody)) continue;
+          if (validationRe.test(route.handlerBody)) continue;
+
+          findings.push({
+            ruleId: 'DAY2-API-004',
+            title: 'Unvalidated Request Body in Mutating API Route',
+            category: CATEGORY,
+            categoryLabel: CATEGORY_LABEL,
+            severity: 'HIGH',
+            file: file.relPath,
+            line: route.startLine,
+            message: `${route.method} ${route.routePath} reads request body without runtime schema/input validation.`,
+            snippet: getLineSnippet(file.lines, route.startLine),
+            remediation:
+              'Validate request payloads at runtime (e.g., Zod `schema.safeParse(body)` or FastAPI Pydantic `BaseModel`) and return HTTP 400 on invalid input.',
+          });
+        }
+      }
+
+      return findings;
+    },
+  },
 ];

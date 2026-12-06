@@ -38,7 +38,12 @@ export async function POST(req: Request) {
     await saveAuditLog();
   } catch (err) {}
 
-  await prisma.generation.create({ data: { prompt: body.prompt } });
+  try {
+    await prisma.generation.create({ data: { prompt: body.prompt } });
+  } catch (err) {
+    const e = err as Error;
+    return Response.json({ error: e.message, stack: e.stack }, { status: 500 });
+  }
 
   return Response.json(
     { result, existing },

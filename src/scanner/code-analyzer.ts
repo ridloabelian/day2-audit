@@ -54,6 +54,81 @@ export function getLineSnippet(lines: string[], line: number): string | undefine
   return trimmed.length > 140 ? `${trimmed.slice(0, 137)}...` : trimmed;
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'default',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'in',
+  'instanceof',
+  'of',
+  'new',
+  'else',
+  'do',
+]);
+
+function isRegexStart(out: string[]): boolean {
+  let j = out.length - 1;
+  while (j >= 0 && /\s/.test(out[j]!)) {
+    j--;
+  }
+  if (j < 0) return true;
+  const prev = out[j]!;
+  if (prev === '+' && j > 0 && out[j - 1] === '+') return false;
+  if (prev === '-' && j > 0 && out[j - 1] === '-') return false;
+  if ('=([{,;:!?&|^~+-*%<>/'.includes(prev)) return true;
+
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let start = j;
+    while (start > 0 && /[A-Za-z0-9_$]/.test(out[start - 1]!)) {
+      start--;
+    }
+    const word = out.slice(start, j + 1).join('');
+    return REGEX_PREFIX_KEYWORDS.has(word);
+  }
+  return false;
+}
+
+function findRegexLiteralEnd(code: string, slashIndex: number): number {
+  let i = slashIndex + 1;
+  let inCharClass = false;
+  while (i < code.length) {
+    const ch = code[i]!;
+    if (ch === '\n' || ch === '\r') return -1;
+    if (ch === '\\') {
+      if (i + 1 >= code.length || code[i + 1] === '\n' || code[i + 1] === '\r') {
+        return -1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      i++;
+      continue;
+    }
+    if (ch === ']' && inCharClass) {
+      inCharClass = false;
+      i++;
+      continue;
+    }
+    if (ch === '/' && !inCharClass) {
+      let end = i + 1;
+      while (end < code.length && /[a-z]/i.test(code[end]!)) {
+        end++;
+      }
+      return end;
+    }
+    i++;
+  }
+  return -1;
+}
+
 /**
  * Strip comments while preserving exact string literals and newline offsets
  * so line numbers remain 1:1 with the original source file.
@@ -152,6 +227,103 @@ export function stripCommentsKeepLines(code: string, lang: CommentLang): string 
         i++;
       }
       continue;
+    }
+
+    // JS regex literals (avoid misinterpreting quotes inside /.../ as string delimiters)
+    if (lang === 'js' && ch === '/' && isRegexStart(out)) {
+      const regexEnd = findRegexLiteralEnd(code, i);
+      if (regexEnd !== -1) {
+        for (let k = i; k < regexEnd; k++) {
+          out.push(code[k]!);
+        }
+        i = regexEnd;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join('');
+}
+
+/**
+ * Strip comments, string literal contents, and JS regex literal contents while keeping
+ * outer delimiters and exact line offsets intact so code identifiers outside literals remain searchable.
+ */
+export function stripStringsAndRegexesKeepLines(
+  code: string,
+  lang: 'js' | 'py',
+): string {
+  const stripped = stripCommentsKeepLines(code, lang);
+  const out: string[] = [];
+  const len = stripped.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = stripped[i]!;
+
+    if (
+      lang === 'py' &&
+      (ch === '"' || ch === "'") &&
+      stripped[i + 1] === ch &&
+      stripped[i + 2] === ch
+    ) {
+      const quote = ch;
+      out.push(quote, quote, quote);
+      i += 3;
+      while (i < len) {
+        const c = stripped[i]!;
+        if (c === '\\' && i + 1 < len) {
+          out.push(' ', stripped[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (c === quote && stripped[i + 1] === quote && stripped[i + 2] === quote) {
+          out.push(quote, quote, quote);
+          i += 3;
+          break;
+        }
+        out.push(c === '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || (lang === 'js' && ch === '`')) {
+      const quote = ch;
+      out.push(quote);
+      i++;
+      while (i < len) {
+        const c = stripped[i]!;
+        if (c === '\\' && i + 1 < len) {
+          out.push(' ', stripped[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          out.push(quote);
+          i++;
+          break;
+        }
+        out.push(c === '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+
+    if (lang === 'js' && ch === '/' && isRegexStart(out)) {
+      const regexEnd = findRegexLiteralEnd(stripped, i);
+      if (regexEnd !== -1) {
+        out.push('/');
+        for (let k = i + 1; k < regexEnd; k++) {
+          const rc = stripped[k]!;
+          out.push(rc === '/' ? '/' : /[a-z]/i.test(rc) && k > stripped.lastIndexOf('/', regexEnd - 1) ? rc : ' ');
+        }
+        i = regexEnd;
+        continue;
+      }
     }
 
     out.push(ch);
