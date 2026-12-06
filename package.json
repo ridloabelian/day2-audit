@@ -1,6 +1,6 @@
 {
   "name": "day2-audit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Fast offline Day-2 production readiness scanner for vibe-coded web & AI apps",
   "type": "module",
   "license": "MIT",
