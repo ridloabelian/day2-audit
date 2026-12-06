@@ -1,5 +1,10 @@
 export { scanRepository, buildScanContext } from './scanner/engine.js';
-export { detectStack, parsePackageJson, getAllPackageDeps } from './detector/stack-detector.js';
+export {
+  detectStack,
+  parsePackageJson,
+  parseAllPackageJsons,
+  getAllPackageDeps,
+} from './detector/stack-detector.js';
 export { loadConfig, validateConfigObject } from './config.js';
 export {
   parseInlineIgnores,

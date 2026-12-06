@@ -1,6 +1,8 @@
 import {
   extractHttpRoutes,
+  extractServerActions,
   getLineSnippet,
+  getWorkerEntries,
   offsetToLine,
   stripCommentsKeepLines,
 } from '../scanner/code-analyzer.js';
@@ -12,30 +14,56 @@ const CATEGORY_LABEL = CATEGORIES[CATEGORY];
 const AUTH_EXEMPT_ROUTE_RE =
   /\/(?:auth|login|signin|signup|register|logout|callback|webhooks?|health|healthz|ready|live|ping)(?:\/|$)/i;
 
+const AUTH_EXEMPT_ACTION_RE =
+  /^(?:login|logIn|signIn|signin|signUp|signup|register|logout|logOut|signOut|signout|forgotPassword|resetPassword|verifyEmail|acceptInvite)$/i;
+
+const READ_ONLY_ACTION_NAME_RE = /^(?:get|list|fetch|read|load|search|find)[A-Z_]/;
+const WRITE_MUTATION_RE =
+  /\.(?:create|update|delete|insert|upsert|remove|set|save|write|destroy|execute|mutate)\s*\(|\b(?:INSERT|UPDATE|DELETE)\b/i;
+
 const AUTH_CHECK_RE =
   /\b(?:getServerSession|getSession|getUser|currentUser|getAuth|requireAuth|withAuth|clerkMiddleware|verifyToken|verifyJwt|jwtVerify|isAuthenticated|ensureAuthenticated|authenticate|HTTPBearer|OAuth2PasswordBearer|Depends)\b|jwt\.verify\b|headers\.get\(\s*['"]authorization['"]\s*\)|req\.headers\.authorization\b|x-api-key/i;
 
 const CLIENT_SECRET_ENV_RE =
-  /\b(?:NEXT_PUBLIC_|VITE_)[A-Z0-9_]*(?:SECRET|PRIVATE|SERVICE_ROLE|DATABASE_URL|PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY)[A-Z0-9_]*\b/g;
+  /\b(?:NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(?:SECRET|PRIVATE|PRIVATE_KEY|SERVICE_ROLE|DATABASE_URL|PASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|STRIPE_SECRET|JWT_SECRET|API_SECRET)[A-Z0-9_]*\b/g;
 
 const SECRET_LITERAL_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: 'OpenAI API key', re: /\bsk-proj-[A-Za-z0-9_-]{16,}\b/g },
   { label: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
   { label: 'Stripe live secret key', re: /\bsk_live_[A-Za-z0-9]{16,}\b/g },
+  { label: 'Stripe restricted live key', re: /\brk_live_[A-Za-z0-9]{16,}\b/g },
   { label: 'GitHub personal access token', re: /\bghp_[A-Za-z0-9]{20,}\b/g },
+  { label: 'GitHub fine-grained access token', re: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
   { label: 'AWS access key ID', re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { label: 'Google / Gemini API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { label: 'Slack API token', re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
+  { label: 'Groq API key', re: /\bgsk_[A-Za-z0-9]{20,}\b/g },
+  { label: 'Resend API key', re: /\bre_[A-Za-z0-9_]{20,}\b/g },
   {
-    label: 'hardcoded database connection string with credentials',
-    re: /\bpostgres(?:ql)?:\/\/[^/\s:'"`]+:[^/\s'"`@]+@(?!localhost\b|127\.0\.0\.1\b)[^\s'"`]+/gi,
+    label: 'PEM private key header',
+    re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/g,
+  },
+  {
+    label: 'hardcoded database or cache connection string with credentials',
+    re: /\b(?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql|rediss?):\/\/[^/\s:'"`]+:[^/\s'"`@]+@(?!localhost\b|127\.0\.0\.1\b)[^\s'"`]+/gi,
   },
 ];
 
 function maskSecrets(lineText: string): string {
   let masked = lineText
-    .replace(/\b(sk-proj-|sk-ant-|sk_live_|ghp_)[A-Za-z0-9_-]+/g, '$1***REDACTED***')
-    .replace(/\b(AKIA)[0-9A-Z]{16}\b/g, '$1***REDACTED***')
     .replace(
-      /(postgres(?:ql)?:\/\/[^/\s:'"`]+:)[^/\s'"`@]+(@)/gi,
+      /\b(sk-proj-|sk-ant-|sk_live_|rk_live_|ghp_|github_pat_|gsk_|re_)[A-Za-z0-9_-]+/g,
+      '$1***REDACTED***',
+    )
+    .replace(/\b(AKIA)[0-9A-Z]{16}\b/g, '$1***REDACTED***')
+    .replace(/\b(AIza)[0-9A-Za-z_-]{35}\b/g, '$1***REDACTED***')
+    .replace(/\b(xox[baprs]-)[0-9A-Za-z-]{10,}\b/g, '$1***REDACTED***')
+    .replace(
+      /-----BEGIN ((?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY)-----/g,
+      '-----BEGIN ***REDACTED*** $1-----',
+    )
+    .replace(
+      /((?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql|rediss?):\/\/[^/\s:'"`]+:)[^/\s'"`@]+(@)/gi,
       '$1***REDACTED***$2',
     );
   if (masked.length > 140) masked = `${masked.slice(0, 137)}...`;
@@ -69,30 +97,25 @@ function isRealEnvFile(relPath: string): boolean {
   );
 }
 
-function getWorkerEntries(ctx: ScanContext): Set<string> {
-  const entries = new Set<string>();
-  const wrangler = ctx.fileMap.get('wrangler.toml');
-  if (wrangler) {
-    const m = /^\s*main\s*=\s*['"]([^'"]+)['"]/m.exec(wrangler.content);
-    if (m?.[1]) entries.add(m[1].replace(/^\.\//, ''));
-  }
-  if (ctx.stack.stacks.includes('cloudflare-workers')) {
-    entries.add('src/index.ts');
-    entries.add('src/index.js');
-  }
-  return entries;
-}
-
 function hasGlobalApiAuthMiddleware(ctx: ScanContext): boolean {
   const candidates = ['middleware.ts', 'middleware.js', 'src/middleware.ts', 'src/middleware.js'];
   for (const rel of candidates) {
     const f = ctx.fileMap.get(rel);
     if (!f) continue;
     const stripped = stripCommentsKeepLines(f.content, 'js');
-    if (
-      /\b(?:clerkMiddleware|withAuth|getToken|supabase\.auth\.getUser)\b/.test(stripped) ||
-      (/\bauth\s*\(/.test(stripped) && /\/api/.test(stripped))
-    ) {
+    if (/\b(?:clerkMiddleware|withAuth)\b|\.protect\s*\(/.test(stripped)) {
+      return true;
+    }
+    const hasAuthCheck =
+      /\b(?:supabase\.auth\.getUser|getToken|getSession|verifyToken|jwtVerify|requireAuth)\b/.test(
+        stripped,
+      ) ||
+      (/\bauth\s*\(/.test(stripped) && /\/api/.test(stripped));
+    const hasEnforcement =
+      /\b(?:status\s*:\s*40[13]|NextResponse\.redirect|Response\.redirect)\b/.test(
+        stripped,
+      );
+    if (hasAuthCheck && hasEnforcement) {
       return true;
     }
   }
@@ -106,7 +129,7 @@ export const authDataRules: Rule[] = [
     category: CATEGORY,
     severity: 'CRITICAL',
     description:
-      'SQL migrations create application tables without enabling Row Level Security (ENABLE ROW LEVEL SECURITY).',
+      'SQL migrations create application tables without enabling Row Level Security or define overly permissive USING (true) write policies.',
     check(ctx: ScanContext): Finding[] {
       const hasSupabase = ctx.stack.stacks.includes('supabase');
       const sqlFiles = ctx.files.filter((f) => {
@@ -132,6 +155,8 @@ export const authDataRules: Rule[] = [
       const findings: Finding[] = [];
       const createTableRe =
         /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)\s*\(/gi;
+      const createPolicyRe =
+        /CREATE\s+POLICY\s+("[^"]+"|[^\s(]+)\s+ON\s+([a-zA-Z0-9_."]+)\b([^;]*);/gi;
 
       for (const file of sqlFiles) {
         const stripped = stripCommentsKeepLines(file.content, 'sql');
@@ -166,6 +191,34 @@ export const authDataRules: Rule[] = [
             });
           }
         }
+
+        let pm: RegExpExecArray | null;
+        while ((pm = createPolicyRe.exec(stripped)) !== null) {
+          const policyName = pm[1]!.replace(/"/g, '');
+          const tableName = pm[2]!.replace(/"/g, '');
+          const clause = pm[3] ?? '';
+          if (/\bTO\s+service_role\b/i.test(clause)) continue;
+
+          const forMatch = /\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b/i.exec(clause);
+          const operation = forMatch?.[1]?.toUpperCase() ?? 'ALL';
+          if (operation === 'SELECT') continue;
+
+          if (/\b(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)/i.test(clause)) {
+            const line = offsetToLine(stripped, pm.index);
+            findings.push({
+              ruleId: 'DAY2-AUTH-001',
+              title: 'Supabase / SQL Migration Missing Row Level Security (RLS)',
+              category: CATEGORY,
+              categoryLabel: CATEGORY_LABEL,
+              severity: 'CRITICAL',
+              file: file.relPath,
+              line,
+              message: `RLS policy "${policyName}" on "${tableName}" allows unrestricted ${operation} access via USING (true) / WITH CHECK (true).`,
+              snippet: getLineSnippet(file.lines, line),
+              remediation: `Replace permissive true predicates with caller ownership checks or restrict TO service_role:\nCREATE POLICY "${policyName}" ON ${pm[2]} FOR ${operation} USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);`,
+            });
+          }
+        }
       }
 
       return findings;
@@ -177,40 +230,64 @@ export const authDataRules: Rule[] = [
     category: CATEGORY,
     severity: 'CRITICAL',
     description:
-      'POST/PUT/PATCH/DELETE API handlers mutate state without verifying a session, JWT, or API key.',
+      'POST/PUT/PATCH/DELETE API handlers and Next.js Server Actions mutate state without verifying a session, JWT, or API key.',
     check(ctx: ScanContext): Finding[] {
-      if (hasGlobalApiAuthMiddleware(ctx)) return [];
-
+      const globalApiAuth = hasGlobalApiAuthMiddleware(ctx);
       const workerEntries = getWorkerEntries(ctx);
       const findings: Finding[] = [];
 
       for (const file of ctx.files) {
         if (file.isTest) continue;
-        const routes = extractHttpRoutes(file, workerEntries.has(file.relPath));
-        if (routes.length === 0) continue;
 
-        const fileStripped = stripCommentsKeepLines(
-          file.content,
-          file.ext === '.py' ? 'py' : 'js',
-        );
-        const fileHasGlobalRouterAuth =
-          /(?:app|router)\.use\s*\([^)]*(?:auth|jwt|session|verify|requireUser)/i.test(
-            fileStripped,
-          );
+        if (!globalApiAuth) {
+          const routes = extractHttpRoutes(file, workerEntries.has(file.relPath));
+          if (routes.length > 0) {
+            const fileStripped = stripCommentsKeepLines(
+              file.content,
+              file.ext === '.py' ? 'py' : 'js',
+            );
+            const fileHasGlobalRouterAuth =
+              /(?:app|router)\.use\s*\([^)]*(?:auth|jwt|session|verify|requireUser)/i.test(
+                fileStripped,
+              );
 
-        for (const route of routes) {
-          const isMutating =
-            route.method === 'POST' ||
-            route.method === 'PUT' ||
-            route.method === 'PATCH' ||
-            route.method === 'DELETE' ||
-            (route.method === 'ALL' && route.framework === 'nextjs-pages');
-          if (!isMutating) continue;
-          if (AUTH_EXEMPT_ROUTE_RE.test(route.routePath)) continue;
-          if (AUTH_EXEMPT_ROUTE_RE.test(`/${file.relPath}`)) continue;
+            for (const route of routes) {
+              const isMutating =
+                route.method === 'POST' ||
+                route.method === 'PUT' ||
+                route.method === 'PATCH' ||
+                route.method === 'DELETE' ||
+                (route.method === 'ALL' && route.framework === 'nextjs-pages');
+              if (!isMutating) continue;
+              if (AUTH_EXEMPT_ROUTE_RE.test(route.routePath)) continue;
+              if (AUTH_EXEMPT_ROUTE_RE.test(`/${file.relPath}`)) continue;
 
-          if (fileHasGlobalRouterAuth) continue;
-          if (AUTH_CHECK_RE.test(route.handlerBody)) continue;
+              if (fileHasGlobalRouterAuth) continue;
+              if (AUTH_CHECK_RE.test(route.handlerBody)) continue;
+
+              findings.push({
+                ruleId: 'DAY2-AUTH-002',
+                title: 'State-Mutating API Route Missing Authentication Check',
+                category: CATEGORY,
+                categoryLabel: CATEGORY_LABEL,
+                severity: 'CRITICAL',
+                file: file.relPath,
+                line: route.startLine,
+                message: `${route.method} ${route.routePath} handler lacks session/token authentication checks.`,
+                snippet: getLineSnippet(file.lines, route.startLine),
+                remediation: `Verify the caller before mutating state:\nconst session = await getServerSession(authOptions);\nif (!session?.user) return Response.json({ error: 'Unauthorized' }, { status: 401 });`,
+              });
+            }
+          }
+        }
+
+        const actions = extractServerActions(file);
+        for (const action of actions) {
+          if (AUTH_EXEMPT_ACTION_RE.test(action.name)) continue;
+          if (READ_ONLY_ACTION_NAME_RE.test(action.name) && !WRITE_MUTATION_RE.test(action.body)) {
+            continue;
+          }
+          if (AUTH_CHECK_RE.test(action.body)) continue;
 
           findings.push({
             ruleId: 'DAY2-AUTH-002',
@@ -219,10 +296,10 @@ export const authDataRules: Rule[] = [
             categoryLabel: CATEGORY_LABEL,
             severity: 'CRITICAL',
             file: file.relPath,
-            line: route.startLine,
-            message: `${route.method} ${route.routePath} handler lacks session/token authentication checks.`,
-            snippet: getLineSnippet(file.lines, route.startLine),
-            remediation: `Verify the caller before mutating state:\nconst session = await getServerSession(authOptions);\nif (!session?.user) return Response.json({ error: 'Unauthorized' }, { status: 401 });`,
+            line: action.startLine,
+            message: `Server Action "${action.name}" lacks session/token authentication checks.`,
+            snippet: getLineSnippet(file.lines, action.startLine),
+            remediation: `Verify the caller inside every Server Action:\nconst session = await getServerSession(authOptions);\nif (!session?.user) throw new Error('Unauthorized');`,
           });
         }
       }
@@ -290,7 +367,7 @@ export const authDataRules: Rule[] = [
             : 'js';
         const stripped = stripCommentsKeepLines(file.content, lang);
 
-        // Vector 2: Client-exposed NEXT_PUBLIC_* / VITE_* secret env vars
+        // Vector 2: Client-exposed NEXT_PUBLIC_* / VITE_* / EXPO_PUBLIC_* / REACT_APP_* secret env vars
         const envRe = new RegExp(CLIENT_SECRET_ENV_RE.source, 'g');
         let envMatch: RegExpExecArray | null;
         while ((envMatch = envRe.exec(stripped)) !== null) {
@@ -306,7 +383,7 @@ export const authDataRules: Rule[] = [
             line,
             message: `Client-bundled env var "${envMatch[0]}" exposes a server secret to the browser bundle.`,
             snippet: maskSecrets(rawLine),
-            remediation: `Remove the NEXT_PUBLIC_/VITE_ prefix from "${envMatch[0]}" and read it only inside server routes or Edge/Node workers.`,
+            remediation: `Remove the client public prefix from "${envMatch[0]}" and read it only inside server routes or Edge/Node workers.`,
           });
         }
 

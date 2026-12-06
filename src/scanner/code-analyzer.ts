@@ -1,4 +1,5 @@
-import type { ScannedFile } from '../types.js';
+import path from 'node:path';
+import type { ScanContext, ScannedFile } from '../types.js';
 
 export type CommentLang = 'js' | 'py' | 'sql';
 
@@ -19,6 +20,13 @@ export interface HttpRoute {
   handlerBody: string;
   startLine: number;
   framework: 'nextjs-app' | 'nextjs-pages' | 'node-api' | 'cloudflare-workers' | 'fastapi';
+}
+
+export interface ServerAction {
+  name: string;
+  body: string;
+  startLine: number;
+  kind: 'file-directive' | 'inline-directive';
 }
 
 /**
@@ -506,4 +514,140 @@ export function extractHttpRoutes(
   }
 
   return routes;
+}
+
+function resolveRelativePosix(dir: string, target: string): string {
+  const clean = target.replace(/^\.\//, '');
+  if (!dir || dir === '.') return clean;
+  return path.posix.normalize(`${dir}/${clean}`);
+}
+
+/**
+ * Resolve Cloudflare Workers entry files from wrangler.toml/json/jsonc or default entrypoints.
+ */
+export function getWorkerEntries(ctx: ScanContext): Set<string> {
+  const entries = new Set<string>();
+
+  for (const file of ctx.files) {
+    const base = path.posix.basename(file.relPath);
+    const dir = path.posix.dirname(file.relPath);
+
+    if (base === 'wrangler.toml') {
+      const m = /^\s*main\s*=\s*['"]([^'"]+)['"]/m.exec(file.content);
+      if (m?.[1]) {
+        entries.add(resolveRelativePosix(dir, m[1]));
+      } else {
+        entries.add(resolveRelativePosix(dir, 'src/index.ts'));
+        entries.add(resolveRelativePosix(dir, 'src/index.js'));
+      }
+    } else if (base === 'wrangler.json' || base === 'wrangler.jsonc') {
+      const stripped = stripCommentsKeepLines(file.content, 'js');
+      const m = /"main"\s*:\s*"([^"]+)"/.exec(stripped);
+      if (m?.[1]) {
+        entries.add(resolveRelativePosix(dir, m[1]));
+      } else {
+        entries.add(resolveRelativePosix(dir, 'src/index.ts'));
+        entries.add(resolveRelativePosix(dir, 'src/index.js'));
+      }
+    }
+  }
+
+  if (ctx.stack.stacks.includes('cloudflare-workers')) {
+    entries.add('src/index.ts');
+    entries.add('src/index.js');
+  }
+
+  return entries;
+}
+
+/**
+ * Extract Next.js Server Actions ('use server' file-level exports or inline function directives).
+ */
+export function extractServerActions(file: ScannedFile): ServerAction[] {
+  if (file.isTest) return [];
+  if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'].includes(file.ext)) {
+    return [];
+  }
+  if (/(?:^|\/)route\.[jt]sx?$/.test(file.relPath)) {
+    return [];
+  }
+
+  const stripped = stripCommentsKeepLines(file.content, 'js');
+  const actions: ServerAction[] = [];
+  const seen = new Set<string>();
+
+  const hasFileDirective = /^\s*['"]use server['"]\s*(?:;|\r?\n|$)/.test(stripped);
+
+  if (hasFileDirective) {
+    const fnRe = /\bexport\s+(?:default\s+)?async\s+function\s*([A-Za-z0-9_$]*)\s*\(/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRe.exec(stripped)) !== null) {
+      const name = m[1] || 'defaultAction';
+      const startLine = offsetToLine(stripped, m.index);
+      const paren = extractBalancedParens(stripped, m.index + m[0].length - 1);
+      const body = extractFunctionBodyAfterParams(stripped, paren.endIndex);
+      const key = `${name}:${startLine}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        actions.push({
+          name,
+          body: `${paren.body}\n${body}`,
+          startLine,
+          kind: 'file-directive',
+        });
+      }
+    }
+
+    const constRe =
+      /\bexport\s+(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*async\s*(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*(?::[^=>{]+)?=>/g;
+    while ((m = constRe.exec(stripped)) !== null) {
+      const name = m[1]!;
+      const startLine = offsetToLine(stripped, m.index);
+      let cursor = m.index + m[0].length;
+      while (cursor < stripped.length && /\s/.test(stripped[cursor]!)) {
+        cursor++;
+      }
+      const body =
+        stripped[cursor] === '{'
+          ? extractBalancedBlock(stripped, cursor).body
+          : stripped.slice(cursor, cursor + 300);
+      const key = `${name}:${startLine}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        actions.push({
+          name,
+          body,
+          startLine,
+          kind: 'file-directive',
+        });
+      }
+    }
+
+    return actions;
+  }
+
+  // Inline 'use server' inside async functions
+  const inlineRe =
+    /(?:async\s+function\s+([A-Za-z0-9_$]+)\s*\([^)]*\)|(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*async\s*(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*(?::[^=>{]+)?=>)\s*(?::[^{=]+)?\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = inlineRe.exec(stripped)) !== null) {
+    const openBraceIdx = m.index + m[0].length - 1;
+    const { body } = extractBalancedBlock(stripped, openBraceIdx);
+    if (/^\s*['"]use server['"]\s*(?:;|\r?\n)/.test(body)) {
+      const name = m[1] || m[2] || 'inlineAction';
+      const startLine = offsetToLine(stripped, m.index);
+      const key = `${name}:${startLine}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        actions.push({
+          name,
+          body,
+          startLine,
+          kind: 'inline-directive',
+        });
+      }
+    }
+  }
+
+  return actions;
 }

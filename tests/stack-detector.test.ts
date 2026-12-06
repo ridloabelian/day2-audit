@@ -58,4 +58,35 @@ describe('stack-detector', () => {
       },
     );
   });
+
+  it('aggregates monorepo workspace package.json files and detects Gemini & LangChain SDKs', async () => {
+    await withTempRepo(
+      {
+        'package.json': JSON.stringify({ name: 'monorepo', private: true }),
+        'package-lock.json': '{"lockfileVersion":3}',
+        'apps/web/package.json': JSON.stringify({
+          dependencies: {
+            next: '^15.1.0',
+            '@google/genai': '^0.12.0',
+          },
+        }),
+        'apps/worker/wrangler.jsonc': '{\n  // edge worker\n  "main": "src/worker.ts"\n}\n',
+        'packages/agent/package.json': JSON.stringify({
+          dependencies: {
+            '@langchain/openai': '^0.4.0',
+          },
+        }),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        expect(ctx.packageJsons).toHaveLength(3);
+        expect(ctx.stack.stacks).toEqual(
+          expect.arrayContaining(['nextjs', 'cloudflare-workers']),
+        );
+        expect(ctx.stack.aiSdks).toEqual(
+          expect.arrayContaining(['Google Gemini SDK', 'LangChain']),
+        );
+      },
+    );
+  });
 });

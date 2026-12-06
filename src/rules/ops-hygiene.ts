@@ -1,10 +1,11 @@
+import path from 'node:path';
 import { getAllPackageDeps } from '../detector/stack-detector.js';
 import {
   getLineSnippet,
   offsetToLine,
   stripCommentsKeepLines,
 } from '../scanner/code-analyzer.js';
-import { CATEGORIES, type Finding, type Rule, type ScanContext } from '../types.js';
+import { CATEGORIES, type Finding, type PackageJsonContext, type Rule, type ScanContext } from '../types.js';
 
 const CATEGORY = 'ops-hygiene' as const;
 const CATEGORY_LABEL = CATEGORIES[CATEGORY];
@@ -34,6 +35,11 @@ function findJsonKeyLine(lines: string[], key: string): number {
     if (re.test(lines[i]!)) return i + 1;
   }
   return 1;
+}
+
+function getPackageJsonList(ctx: ScanContext): PackageJsonContext[] {
+  if (ctx.packageJsons.length > 0) return ctx.packageJsons;
+  return ctx.packageJson ? [ctx.packageJson] : [];
 }
 
 export const opsHygieneRules: Rule[] = [
@@ -103,11 +109,10 @@ export const opsHygieneRules: Rule[] = [
       'Missing lockfiles or "*" / "latest" dependencies lead to non-deterministic builds and surprise breaking upgrades.',
     check(ctx: ScanContext): Finding[] {
       const findings: Finding[] = [];
+      const pkgs = getPackageJsonList(ctx);
 
-      if (ctx.packageJson) {
-        const deps = getAllPackageDeps(ctx.packageJson);
-        const hasAnyDeps = Object.keys(deps).length > 0;
-
+      if (pkgs.length > 0) {
+        const hasAnyDeps = pkgs.some((pkg) => Object.keys(getAllPackageDeps(pkg)).length > 0);
         if (hasAnyDeps && !ctx.stack.hasLockfile) {
           findings.push({
             ruleId: 'DAY2-OPS-002',
@@ -115,45 +120,49 @@ export const opsHygieneRules: Rule[] = [
             category: CATEGORY,
             categoryLabel: CATEGORY_LABEL,
             severity: 'MEDIUM',
-            file: 'package.json',
+            file: pkgs[0]!.raw.relPath,
             line: 1,
             message: 'No package manager lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock, or bun.lock) found.',
             remediation: 'Generate and commit a deterministic lockfile by running `npm install --package-lock-only` (or `pnpm install`).',
           });
         }
 
-        for (const section of ['dependencies', 'devDependencies'] as const) {
-          const rawSection = ctx.packageJson.data[section];
-          if (!rawSection || typeof rawSection !== 'object' || Array.isArray(rawSection)) {
-            continue;
-          }
-          for (const [name, version] of Object.entries(rawSection as Record<string, unknown>)) {
-            if (typeof version !== 'string') continue;
-            const trimmed = version.trim();
-            if (trimmed === '*' || trimmed === '' || trimmed === 'latest') {
-              const line = findJsonKeyLine(ctx.packageJson.raw.lines, name);
-              findings.push({
-                ruleId: 'DAY2-OPS-002',
-                title: 'Missing Lockfile or Unpinned Wildcard Dependencies',
-                category: CATEGORY,
-                categoryLabel: CATEGORY_LABEL,
-                severity: 'MEDIUM',
-                file: 'package.json',
-                line,
-                message: `Dependency "${name}" uses unpinned version "${trimmed || '(empty)'}".`,
-                snippet: getLineSnippet(ctx.packageJson.raw.lines, line),
-                remediation: `Pin "${name}" to an explicit semver range (e.g., "${name}": "^4.86.0").`,
-              });
+        for (const pkg of pkgs) {
+          for (const section of ['dependencies', 'devDependencies'] as const) {
+            const rawSection = pkg.data[section];
+            if (!rawSection || typeof rawSection !== 'object' || Array.isArray(rawSection)) {
+              continue;
+            }
+            for (const [name, version] of Object.entries(rawSection as Record<string, unknown>)) {
+              if (typeof version !== 'string') continue;
+              const trimmed = version.trim();
+              if (trimmed === '*' || trimmed === '' || trimmed === 'latest') {
+                const line = findJsonKeyLine(pkg.raw.lines, name);
+                findings.push({
+                  ruleId: 'DAY2-OPS-002',
+                  title: 'Missing Lockfile or Unpinned Wildcard Dependencies',
+                  category: CATEGORY,
+                  categoryLabel: CATEGORY_LABEL,
+                  severity: 'MEDIUM',
+                  file: pkg.raw.relPath,
+                  line,
+                  message: `Dependency "${name}" uses unpinned version "${trimmed || '(empty)'}".`,
+                  snippet: getLineSnippet(pkg.raw.lines, line),
+                  remediation: `Pin "${name}" to an explicit semver range (e.g., "${name}": "^4.86.0").`,
+                });
+              }
             }
           }
         }
       }
 
-      const reqTxt = ctx.fileMap.get('requirements.txt');
-      if (reqTxt) {
-        const hasPyLock = ctx.stack.lockfiles.some((l) =>
-          /(?:poetry\.lock|uv\.lock|Pipfile\.lock)$/.test(l),
-        );
+      const hasPyLock = ctx.stack.lockfiles.some((l) =>
+        /(?:poetry\.lock|uv\.lock|Pipfile\.lock)$/.test(l),
+      );
+      const reqFiles = ctx.files.filter(
+        (f) => !f.isTest && path.posix.basename(f.relPath) === 'requirements.txt',
+      );
+      for (const reqTxt of reqFiles) {
         reqTxt.lines.forEach((rawLine, idx) => {
           const lineNo = idx + 1;
           const clean = rawLine.split('#')[0]?.trim() ?? '';
@@ -186,58 +195,70 @@ export const opsHygieneRules: Rule[] = [
     description:
       'Database-backed projects should use versioned migrations (never destructive push in build scripts) and have documented backup automation.',
     check(ctx: ScanContext): Finding[] {
-      const deps = getAllPackageDeps(ctx.packageJson);
-      const hasDbDep = Object.keys(deps).some((d) => DB_DEP_NAMES.has(d));
-      const pyHasDb = ctx.files.some(
-        (f) =>
-          (f.relPath === 'pyproject.toml' || f.relPath === 'requirements.txt') &&
-          /\b(?:sqlalchemy|psycopg|alembic|prisma|supabase)\b/i.test(f.content),
+      const pkgs = getPackageJsonList(ctx);
+      const hasDbDep = pkgs.some((pkg) =>
+        Object.keys(getAllPackageDeps(pkg)).some((d) => DB_DEP_NAMES.has(d)),
       );
+      const pyDepFile = ctx.files.find((f) => {
+        const base = path.posix.basename(f.relPath);
+        return (
+          (base === 'pyproject.toml' || base === 'requirements.txt') &&
+          /\b(?:sqlalchemy|psycopg|alembic|prisma|supabase)\b/i.test(f.content)
+        );
+      });
 
       const usesDatabase =
         ctx.stack.stacks.includes('prisma') ||
         ctx.stack.stacks.includes('drizzle') ||
         ctx.stack.stacks.includes('supabase') ||
         hasDbDep ||
-        pyHasDb;
+        Boolean(pyDepFile);
 
       if (!usesDatabase) return [];
 
       const findings: Finding[] = [];
-      const scriptsObj =
-        ctx.packageJson?.data['scripts'] &&
-        typeof ctx.packageJson.data['scripts'] === 'object' &&
-        !Array.isArray(ctx.packageJson.data['scripts'])
-          ? (ctx.packageJson.data['scripts'] as Record<string, unknown>)
-          : {};
+      const allScriptEntries: Array<[string, unknown]> = [];
+      const allScriptKeys: string[] = [];
 
-      const anchorFile = ctx.packageJson
-        ? 'package.json'
-        : ctx.files.find((f) => f.relPath === 'pyproject.toml' || f.relPath === 'requirements.txt')
-            ?.relPath ?? ctx.files[0]?.relPath ?? 'package.json';
+      for (const pkg of pkgs) {
+        const rawScripts = pkg.data['scripts'];
+        if (!rawScripts || typeof rawScripts !== 'object' || Array.isArray(rawScripts)) {
+          continue;
+        }
+        const scriptsObj = rawScripts as Record<string, unknown>;
+        for (const [k, v] of Object.entries(scriptsObj)) {
+          allScriptEntries.push([k, v]);
+          allScriptKeys.push(k);
+        }
 
-      // 1. Check destructive db push in build/start/deploy/postinstall scripts
-      for (const scriptName of ['build', 'start', 'deploy', 'postinstall']) {
-        const cmd = scriptsObj[scriptName];
-        if (typeof cmd === 'string' && /\b(?:prisma\s+db\s+push|drizzle-kit\s+push)\b/.test(cmd)) {
-          const line = ctx.packageJson
-            ? findJsonKeyLine(ctx.packageJson.raw.lines, scriptName)
-            : 1;
-          findings.push({
-            ruleId: 'DAY2-OPS-003',
-            title: 'Missing Database Migration Workflow or Backup Scripts',
-            category: CATEGORY,
-            categoryLabel: CATEGORY_LABEL,
-            severity: 'MEDIUM',
-            file: 'package.json',
-            line,
-            message: `Script "${scriptName}" runs destructive schema push ("${cmd}") instead of versioned migrations.`,
-            snippet: ctx.packageJson ? getLineSnippet(ctx.packageJson.raw.lines, line) : undefined,
-            remediation:
-              'Replace `prisma db push` / `drizzle-kit push` in build/deploy scripts with `prisma migrate deploy` or `drizzle-kit migrate`.',
-          });
+        // 1. Check destructive db push in build/start/deploy/postinstall scripts
+        for (const scriptName of ['build', 'start', 'deploy', 'postinstall']) {
+          const cmd = scriptsObj[scriptName];
+          if (typeof cmd === 'string' && /\b(?:prisma\s+db\s+push|drizzle-kit\s+push)\b/.test(cmd)) {
+            const line = findJsonKeyLine(pkg.raw.lines, scriptName);
+            findings.push({
+              ruleId: 'DAY2-OPS-003',
+              title: 'Missing Database Migration Workflow or Backup Scripts',
+              category: CATEGORY,
+              categoryLabel: CATEGORY_LABEL,
+              severity: 'MEDIUM',
+              file: pkg.raw.relPath,
+              line,
+              message: `Script "${scriptName}" runs destructive schema push ("${cmd}") instead of versioned migrations.`,
+              snippet: getLineSnippet(pkg.raw.lines, line),
+              remediation:
+                'Replace `prisma db push` / `drizzle-kit push` in build/deploy scripts with `prisma migrate deploy` or `drizzle-kit migrate`.',
+            });
+          }
         }
       }
+
+      const anchorFile =
+        ctx.packageJson?.raw.relPath ??
+        pkgs[0]?.raw.relPath ??
+        pyDepFile?.relPath ??
+        ctx.files[0]?.relPath ??
+        'package.json';
 
       // 2. Check presence of migration files or migration script
       const hasMigrationFiles = ctx.allPaths.some((p) =>
@@ -245,7 +266,7 @@ export const opsHygieneRules: Rule[] = [
           p,
         ),
       );
-      const hasMigrateScript = Object.entries(scriptsObj).some(
+      const hasMigrateScript = allScriptEntries.some(
         ([k, v]) =>
           /migrate/i.test(k) ||
           (typeof v === 'string' && /\b(?:migrate\s+deploy|drizzle-kit\s+migrate|alembic\s+upgrade)\b/.test(v)),
@@ -267,7 +288,7 @@ export const opsHygieneRules: Rule[] = [
       }
 
       // 3. Check presence of backup script or CI backup workflow
-      const hasBackupScript = Object.keys(scriptsObj).some((k) => /backup/i.test(k));
+      const hasBackupScript = allScriptKeys.some((k) => /backup/i.test(k));
       const hasBackupFile = ctx.allPaths.some(
         (p) =>
           /(?:^|\/)scripts\/[^/]*backup[^/]*$/.test(p) ||

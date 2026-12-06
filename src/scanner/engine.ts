@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { loadConfig } from '../config.js';
-import { detectStack, parsePackageJson } from '../detector/stack-detector.js';
+import {
+  detectStack,
+  parseAllPackageJsons,
+  parsePackageJson,
+} from '../detector/stack-detector.js';
 import { ALL_RULES } from '../rules/index.js';
 import { scoreFindings } from '../scoring/scorer.js';
 import type {
@@ -27,8 +31,9 @@ export async function buildScanContext(
 
   const fileMap = new Map(files.map((f) => [f.relPath, f]));
   const packageJson = parsePackageJson(files);
+  const packageJsons = parseAllPackageJsons(files);
   const gitignoreContent = fileMap.get('.gitignore')?.content ?? '';
-  const stack = detectStack(files, allPaths, packageJson);
+  const stack = detectStack(files, allPaths, packageJson, packageJsons);
 
   return {
     targetDir: absTarget,
@@ -36,6 +41,7 @@ export async function buildScanContext(
     fileMap,
     allPaths,
     packageJson,
+    packageJsons,
     gitignoreContent,
     gitTrackedEnvFiles,
     stack,

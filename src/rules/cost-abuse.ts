@@ -4,6 +4,7 @@ import {
   extractHttpRoutes,
   extractPythonIndentedBlock,
   getLineSnippet,
+  getWorkerEntries,
   offsetToLine,
   stripCommentsKeepLines,
 } from '../scanner/code-analyzer.js';
@@ -15,11 +16,20 @@ const CATEGORY_LABEL = CATEGORIES[CATEGORY];
 const LLM_CALL_RE =
   /\b(?:[a-zA-Z0-9_$]+\.(?:chat\.completions|responses|messages)\.(?:create|stream)|generateText|streamText|generateObject|streamObject)\s*\(/;
 
+const GEMINI_CALL_RE =
+  /\b[a-zA-Z0-9_$]+(?:\.models)?\.(?:generateContent|generateContentStream|generate_content|generate_content_stream)\s*\(/;
+
+const HAS_LANGCHAIN_RE =
+  /@langchain\/|\blangchain\b|\bChatOpenAI\b|\bChatAnthropic\b|\bChatGoogleGenerativeAI\b/;
+
+const LANGCHAIN_CALL_RE =
+  /\b[a-zA-Z0-9_$]+\.(?:invoke|stream|ainvoke|astream)\s*\(/;
+
 const MAX_TOKEN_RE =
-  /\b(?:max_tokens|maxTokens|max_completion_tokens|maxOutputTokens)\b/;
+  /\b(?:max_tokens|maxTokens|max_completion_tokens|maxOutputTokens|max_output_tokens)\b/;
 
 const TIMEOUT_RE =
-  /\b(?:timeout|abortSignal|signal)\b|AbortSignal\.timeout/;
+  /\b(?:timeout|requestTimeout|abortSignal|signal)\b|AbortSignal\.timeout/;
 
 const RATE_LIMIT_RE =
   /\b(?:ratelimit|rateLimit|rateLimiter|limiter|upstash|Ratelimit|slowapi|RATE_LIMITER|limitByIp|checkRateLimit)\b|express-rate-limit|@fastify\/rate-limit|hono-rate-limiter/i;
@@ -56,9 +66,35 @@ export const costAbuseRules: Rule[] = [
     category: CATEGORY,
     severity: 'HIGH',
     description:
-      'OpenAI, Anthropic, or Vercel AI SDK calls without token caps or timeouts can hang connections and trigger runaway billing.',
+      'OpenAI, Anthropic, Vercel AI SDK, Gemini, or LangChain calls without token caps or timeouts can hang connections and trigger runaway billing.',
     check(ctx: ScanContext): Finding[] {
       const findings: Finding[] = [];
+
+      const pushMissing = (
+        fileRel: string,
+        lines: string[],
+        callee: string,
+        line: number,
+        hasTokens: boolean,
+        hasTimeout: boolean,
+      ): void => {
+        if (hasTokens && hasTimeout) return;
+        const missing: string[] = [];
+        if (!hasTokens) missing.push('max_tokens');
+        if (!hasTimeout) missing.push('timeout / AbortSignal');
+        findings.push({
+          ruleId: 'DAY2-COST-001',
+          title: 'LLM SDK Call Missing max_tokens or Timeout',
+          category: CATEGORY,
+          categoryLabel: CATEGORY_LABEL,
+          severity: 'HIGH',
+          file: fileRel,
+          line,
+          message: `LLM call "${callee}" is missing ${missing.join(' and ')}.`,
+          snippet: getLineSnippet(lines, line),
+          remediation: `Bound generation cost and latency on ${callee}:\n{ model: 'gpt-4o', max_tokens: 1024, messages }, { timeout: 15_000, signal: AbortSignal.timeout(15_000) }`,
+        });
+      };
 
       for (const file of ctx.files) {
         if (file.isTest) continue;
@@ -72,27 +108,56 @@ export const costAbuseRules: Rule[] = [
           /new\s+(?:OpenAI|Anthropic)\s*\(\s*\{[^}]*\btimeout\s*:/s.test(stripped) ||
           /(?:OpenAI|Anthropic)\s*\([^)]*\btimeout\s*=/s.test(stripped);
 
-        const calls = extractCallExpressions(stripped, LLM_CALL_RE);
-        for (const call of calls) {
+        for (const call of extractCallExpressions(stripped, LLM_CALL_RE)) {
           const hasTokens = MAX_TOKEN_RE.test(call.argsText);
           const hasTimeout = clientHasTimeout || TIMEOUT_RE.test(call.argsText);
+          pushMissing(file.relPath, file.lines, call.callee, call.startLine, hasTokens, hasTimeout);
+        }
 
-          if (!hasTokens || !hasTimeout) {
-            const missing: string[] = [];
-            if (!hasTokens) missing.push('max_tokens');
-            if (!hasTimeout) missing.push('timeout / AbortSignal');
-            findings.push({
-              ruleId: 'DAY2-COST-001',
-              title: 'LLM SDK Call Missing max_tokens or Timeout',
-              category: CATEGORY,
-              categoryLabel: CATEGORY_LABEL,
-              severity: 'HIGH',
-              file: file.relPath,
-              line: call.startLine,
-              message: `LLM call "${call.callee}" is missing ${missing.join(' and ')}.`,
-              snippet: getLineSnippet(file.lines, call.startLine),
-              remediation: `Bound generation cost and latency on ${call.callee}:\n{ model: 'gpt-4o', max_tokens: 1024, messages }, { timeout: 15_000, signal: AbortSignal.timeout(15_000) }`,
-            });
+        // Google Gemini SDK calls
+        const geminiCalls = extractCallExpressions(stripped, GEMINI_CALL_RE);
+        if (geminiCalls.length > 0) {
+          const geminiInitCalls = extractCallExpressions(
+            stripped,
+            /\b(?:GoogleGenAI|GoogleGenerativeAI|getGenerativeModel|GenerativeModel)\s*\(/,
+          );
+          const geminiModelHasTokens = geminiInitCalls.some((c) => MAX_TOKEN_RE.test(c.argsText));
+          const geminiClientHasTimeout = geminiInitCalls.some((c) => TIMEOUT_RE.test(c.argsText));
+
+          for (const call of geminiCalls) {
+            const hasTokens = geminiModelHasTokens || MAX_TOKEN_RE.test(call.argsText);
+            const hasTimeout = geminiClientHasTimeout || TIMEOUT_RE.test(call.argsText);
+            pushMissing(
+              file.relPath,
+              file.lines,
+              call.callee,
+              call.startLine,
+              hasTokens,
+              hasTimeout,
+            );
+          }
+        }
+
+        // LangChain invoke/stream calls (gated on LangChain imports/constructors in file)
+        if (HAS_LANGCHAIN_RE.test(stripped)) {
+          const lcInits = extractCallExpressions(
+            stripped,
+            /\b(?:ChatOpenAI|ChatAnthropic|ChatGoogleGenerativeAI)\s*\(/,
+          );
+          const lcModelHasTokens = lcInits.some((c) => MAX_TOKEN_RE.test(c.argsText));
+          const lcModelHasTimeout = lcInits.some((c) => TIMEOUT_RE.test(c.argsText));
+
+          for (const call of extractCallExpressions(stripped, LANGCHAIN_CALL_RE)) {
+            const hasTokens = lcModelHasTokens || MAX_TOKEN_RE.test(call.argsText);
+            const hasTimeout = lcModelHasTimeout || TIMEOUT_RE.test(call.argsText);
+            pushMissing(
+              file.relPath,
+              file.lines,
+              call.callee,
+              call.startLine,
+              hasTokens,
+              hasTimeout,
+            );
           }
         }
       }
@@ -111,11 +176,7 @@ export const costAbuseRules: Rule[] = [
       if (hasGlobalRateLimitMiddleware(ctx)) return [];
 
       const findings: Finding[] = [];
-      const workerEntries = new Set(
-        ctx.stack.stacks.includes('cloudflare-workers')
-          ? ['src/index.ts', 'src/index.js']
-          : [],
-      );
+      const workerEntries = getWorkerEntries(ctx);
 
       for (const file of ctx.files) {
         if (file.isTest) continue;

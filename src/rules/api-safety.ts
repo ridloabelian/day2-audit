@@ -1,6 +1,7 @@
 import {
   extractHttpRoutes,
   getLineSnippet,
+  getWorkerEntries,
   offsetToLine,
   stripCommentsKeepLines,
 } from '../scanner/code-analyzer.js';
@@ -59,10 +60,11 @@ export const apiSafetyRules: Rule[] = [
       'Webhook handlers process incoming events without cryptographic signature verification (Stripe constructEvent, Svix, or HMAC).',
     check(ctx: ScanContext): Finding[] {
       const findings: Finding[] = [];
+      const workerEntries = getWorkerEntries(ctx);
 
       for (const file of ctx.files) {
         if (file.isTest) continue;
-        const routes = extractHttpRoutes(file, false);
+        const routes = extractHttpRoutes(file, workerEntries.has(file.relPath));
         if (routes.length === 0) continue;
 
         const lang = file.ext === '.py' ? 'py' : 'js';

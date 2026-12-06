@@ -95,4 +95,50 @@ describe('Cost & Abuse Protection rules', () => {
       },
     );
   });
+
+  it('DAY2-COST-001 checks Gemini and LangChain calls while ignoring unrelated .invoke() calls', async () => {
+    await withTempRepo(
+      {
+        'src/gemini-bad.ts': [
+          'import { GoogleGenAI } from "@google/genai";',
+          'const ai = new GoogleGenAI({});',
+          'export async function run() {',
+          '  return ai.models.generateContent({ model: "gemini-2.0-flash", contents: "hi" });',
+          '}',
+        ].join('\n'),
+        'src/gemini-good.ts': [
+          'import { GoogleGenAI } from "@google/genai";',
+          'const ai = new GoogleGenAI({ httpOptions: { timeout: 10_000 } });',
+          'export async function run() {',
+          '  return ai.models.generateContent({',
+          '    model: "gemini-2.0-flash",',
+          '    contents: "hi",',
+          '    config: { maxOutputTokens: 512, abortSignal: AbortSignal.timeout(10_000) },',
+          '  });',
+          '}',
+        ].join('\n'),
+        'src/langchain-bad.ts': [
+          'import { ChatOpenAI } from "@langchain/openai";',
+          'const llm = new ChatOpenAI({ model: "gpt-4o" });',
+          'export async function ask() { return llm.invoke("hi"); }',
+        ].join('\n'),
+        'src/langchain-good.ts': [
+          'import { ChatOpenAI } from "@langchain/openai";',
+          'const llm = new ChatOpenAI({ model: "gpt-4o", maxTokens: 500, timeout: 10_000 });',
+          'export async function ask() { return llm.invoke("hi"); }',
+        ].join('\n'),
+        'src/tauri-invoke.ts':
+          'export async function ping(api: any) { return api.invoke("ping"); }\n',
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-COST-001', ctx);
+        expect(findings).toHaveLength(2);
+        expect(findings.map((f) => f.file).sort()).toEqual([
+          'src/gemini-bad.ts',
+          'src/langchain-bad.ts',
+        ]);
+      },
+    );
+  });
 });

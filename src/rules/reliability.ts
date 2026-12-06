@@ -1,6 +1,7 @@
 import {
   extractHttpRoutes,
   getLineSnippet,
+  getWorkerEntries,
   offsetToLine,
   stripCommentsKeepLines,
 } from '../scanner/code-analyzer.js';
@@ -39,12 +40,15 @@ export const reliabilityRules: Rule[] = [
       const findings: Finding[] = [];
       const stacks = new Set(ctx.stack.stacks);
 
+      const workerEntries = getWorkerEntries(ctx);
+
       const allRoutes = ctx.files
         .filter((f) => !f.isTest)
         .flatMap((f) =>
-          extractHttpRoutes(f, stacks.has('cloudflare-workers') && /^src\/index\.[jt]s$/.test(f.relPath)).map(
-            (r) => ({ file: f.relPath, route: r }),
-          ),
+          extractHttpRoutes(f, workerEntries.has(f.relPath)).map((r) => ({
+            file: f.relPath,
+            route: r,
+          })),
         );
 
       const isHttpService =
@@ -233,7 +237,8 @@ export const reliabilityRules: Rule[] = [
 
         if (file.ext === '.py') {
           const stripped = stripCommentsKeepLines(file.content, 'py');
-          const emptyExceptRe = /^[ \t]*except(?:\s+[^:\n]+)?:\s*\n[ \t]*pass\b/gm;
+          const emptyExceptRe =
+            /^[ \t]*except(?:\s+[^:\n]+)?:\s*\n[ \t]*(?:pass|\.\.\.)(?=[ \t]*(?:\n|$))/gm;
           let m: RegExpExecArray | null;
           while ((m = emptyExceptRe.exec(stripped)) !== null) {
             const line = offsetToLine(stripped, m.index);
@@ -245,7 +250,7 @@ export const reliabilityRules: Rule[] = [
               severity: 'HIGH',
               file: file.relPath,
               line,
-              message: 'Empty `except: pass` block silently swallows runtime exceptions.',
+              message: 'Empty `except` block (`pass` / `...`) silently swallows runtime exceptions.',
               snippet: getLineSnippet(file.lines, line),
               remediation: 'Log or re-raise the exception with structured context instead of silently ignoring it.',
             });
@@ -278,6 +283,25 @@ export const reliabilityRules: Rule[] = [
             snippet: getLineSnippet(file.lines, line),
             remediation:
               'Log the error with structured telemetry or propagate it (`console.error(err); throw err;`).',
+          });
+        }
+
+        const emptyPromiseCatchRe =
+          /\.catch\s*\(\s*(?:\(\s*(?:[A-Za-z_$][\w$]*)?\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{\s*\}|undefined|null)\s*\)|\.catch\s*\(\s*function\s*\([^)]*\)\s*\{\s*\}\s*\)/g;
+        while ((m = emptyPromiseCatchRe.exec(stripped)) !== null) {
+          const line = offsetToLine(stripped, m.index);
+          findings.push({
+            ruleId: 'DAY2-REL-003',
+            title: 'Swallowed Errors or Unhandled Promise Rejections',
+            category: CATEGORY,
+            categoryLabel: CATEGORY_LABEL,
+            severity: 'HIGH',
+            file: file.relPath,
+            line,
+            message: 'Empty `.catch()` handler silently swallows rejected promises.',
+            snippet: getLineSnippet(file.lines, line),
+            remediation:
+              'Log or rethrow the rejection inside `.catch((err) => { console.error(err); throw err; })`.',
           });
         }
 

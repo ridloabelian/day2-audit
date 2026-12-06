@@ -12,9 +12,7 @@ const LOCKFILE_NAMES = new Set([
   'Pipfile.lock',
 ]);
 
-export function parsePackageJson(files: ScannedFile[]): PackageJsonContext | undefined {
-  const pkgFile = files.find((f) => f.relPath === 'package.json');
-  if (!pkgFile) return undefined;
+function parseSinglePackageJson(pkgFile: ScannedFile): PackageJsonContext | undefined {
   try {
     const parsed = JSON.parse(pkgFile.content) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -24,6 +22,24 @@ export function parsePackageJson(files: ScannedFile[]): PackageJsonContext | und
     return undefined;
   }
   return undefined;
+}
+
+export function parsePackageJson(files: ScannedFile[]): PackageJsonContext | undefined {
+  const pkgFile = files.find((f) => f.relPath === 'package.json');
+  if (!pkgFile) return undefined;
+  return parseSinglePackageJson(pkgFile);
+}
+
+export function parseAllPackageJsons(files: ScannedFile[]): PackageJsonContext[] {
+  const out: PackageJsonContext[] = [];
+  for (const file of files) {
+    if (file.isTest) continue;
+    if (file.relPath === 'package.json' || file.relPath.endsWith('/package.json')) {
+      const parsed = parseSinglePackageJson(file);
+      if (parsed) out.push(parsed);
+    }
+  }
+  return out;
 }
 
 export function getAllPackageDeps(pkg?: PackageJsonContext): Record<string, string> {
@@ -42,12 +58,25 @@ export function getAllPackageDeps(pkg?: PackageJsonContext): Record<string, stri
   return deps;
 }
 
+function getCombinedDeps(
+  pkg?: PackageJsonContext,
+  allPackageJsons?: PackageJsonContext[],
+): Record<string, string> {
+  const combined: Record<string, string> = {};
+  const list = allPackageJsons && allPackageJsons.length > 0 ? allPackageJsons : pkg ? [pkg] : [];
+  for (const p of list) {
+    Object.assign(combined, getAllPackageDeps(p));
+  }
+  return combined;
+}
+
 export function detectStack(
   files: ScannedFile[],
   allPaths: string[],
   pkg?: PackageJsonContext,
+  allPackageJsons?: PackageJsonContext[],
 ): StackProfile {
-  const deps = getAllPackageDeps(pkg);
+  const deps = getCombinedDeps(pkg, allPackageJsons);
   const depNames = new Set(Object.keys(deps));
   const stacks = new Set<DetectedStackId>();
   const labels: string[] = [];
@@ -70,7 +99,7 @@ export function detectStack(
   else if (hasAppRouter) nextjsRouter = 'app';
   else if (hasPagesRouter) nextjsRouter = 'pages';
 
-  if (depNames.has('next') || hasPathMatch(/^next\.config\./)) {
+  if (depNames.has('next') || hasPathMatch(/(?:^|\/)next\.config\./)) {
     stacks.add('nextjs');
     const routerTag =
       nextjsRouter === 'app'
@@ -141,7 +170,7 @@ export function detectStack(
 
   // Cloudflare Workers
   if (
-    hasPathMatch(/^wrangler\.(?:toml|json|jsonc)$/) ||
+    hasPathMatch(/(?:^|\/)wrangler\.(?:toml|json|jsonc)$/) ||
     depNames.has('wrangler') ||
     depNames.has('@cloudflare/workers-types')
   ) {
@@ -160,9 +189,10 @@ export function detectStack(
 
   // Python / FastAPI
   const pyFiles = files.filter((f) => f.ext === '.py' && !f.isTest);
-  const pyDepsFiles = files.filter(
-    (f) => f.relPath === 'pyproject.toml' || f.relPath === 'requirements.txt' || f.relPath === 'Pipfile',
-  );
+  const pyDepsFiles = files.filter((f) => {
+    const base = path.posix.basename(f.relPath);
+    return base === 'pyproject.toml' || base === 'requirements.txt' || base === 'Pipfile';
+  });
   const hasFastapiInDeps = pyDepsFiles.some((f) => /\bfastapi\b/i.test(f.content));
   const hasFastapiInCode = pyFiles.some((f) => /\bfrom\s+fastapi\b|\bFastAPI\s*\(/.test(f.content));
   if (hasFastapiInDeps || hasFastapiInCode) {
@@ -195,10 +225,27 @@ export function detectStack(
   ) {
     aiSdks.add('Vercel AI SDK');
   }
-  if (depNames.has('@google/generative-ai') || depNames.has('@google/genai')) {
+  if (
+    depNames.has('@google/generative-ai') ||
+    depNames.has('@google/genai') ||
+    hasCodeMatch(
+      jsExts,
+      /from\s+['"]@google\/(?:generative-ai|genai)['"]|require\(['"]@google\/(?:generative-ai|genai)['"]\)|new\s+GoogleGen(?:AI|erativeAI)\s*\(/,
+    ) ||
+    /\bgoogle[-_](?:generativeai|genai)\b/i.test(pyAndDepsText)
+  ) {
     aiSdks.add('Google Gemini SDK');
   }
-  if (depNames.has('langchain') || depNames.has('@langchain/core')) {
+  if (
+    depNames.has('langchain') ||
+    depNames.has('@langchain/core') ||
+    [...depNames].some((d) => d.startsWith('@langchain/')) ||
+    hasCodeMatch(
+      jsExts,
+      /from\s+['"](?:@langchain\/[^'"]+|langchain[^'"]*)['"]|require\(['"](?:@langchain\/[^'"]+|langchain[^'"]*)['"]\)|new\s+Chat(?:OpenAI|Anthropic|GoogleGenerativeAI)\s*\(/,
+    ) ||
+    /\blangchain\b/i.test(pyAndDepsText)
+  ) {
     aiSdks.add('LangChain');
   }
 

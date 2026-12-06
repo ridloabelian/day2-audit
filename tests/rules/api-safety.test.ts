@@ -80,4 +80,25 @@ describe('API & Webhook Safety rules', () => {
       },
     );
   });
+
+  it('DAY2-API-001 checks Cloudflare Worker webhook handlers declared in wrangler.toml', async () => {
+    await withTempRepo(
+      {
+        'wrangler.toml': 'name = "wh"\nmain = "src/webhooks/stripe.ts"\n',
+        'src/webhooks/stripe.ts': [
+          'export default {',
+          '  async fetch(req: Request) {',
+          '    return Response.json(await req.json());',
+          '  },',
+          '};',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-API-001', ctx);
+        expect(findings).toHaveLength(1);
+        expect(findings[0]?.file).toBe('src/webhooks/stripe.ts');
+      },
+    );
+  });
 });

@@ -65,6 +65,7 @@ export interface ScanContext {
   fileMap: Map<string, ScannedFile>;
   allPaths: string[];
   packageJson?: PackageJsonContext;
+  packageJsons: PackageJsonContext[];
   gitignoreContent: string;
   gitTrackedEnvFiles: string[];
   stack: StackProfile;

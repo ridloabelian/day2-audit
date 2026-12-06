@@ -74,4 +74,36 @@ describe('Ops & Dependency Hygiene rules', () => {
       },
     );
   });
+
+  it('DAY2-OPS-002 and DAY2-OPS-003 inspect monorepo subpackage package.json files', async () => {
+    await withTempRepo(
+      {
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'package-lock.json': '{"lockfileVersion":3}',
+        'apps/web/package.json': JSON.stringify(
+          {
+            name: 'web',
+            scripts: {
+              build: 'drizzle-kit push && next build',
+            },
+            dependencies: {
+              'drizzle-orm': '^0.39.0',
+              zod: 'latest',
+            },
+          },
+          null,
+          2,
+        ),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const ops2 = runRule('DAY2-OPS-002', ctx);
+        expect(ops2).toHaveLength(1);
+        expect(ops2[0]?.file).toBe('apps/web/package.json');
+
+        const ops3 = runRule('DAY2-OPS-003', ctx);
+        expect(ops3.some((f) => f.file === 'apps/web/package.json' && f.message.includes('drizzle-kit push'))).toBe(true);
+      },
+    );
+  });
 });

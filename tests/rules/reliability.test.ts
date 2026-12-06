@@ -75,4 +75,32 @@ describe('Reliability & Resilience rules', () => {
       },
     );
   });
+
+  it('DAY2-REL-003 detects swallowed promise .catch(() => {}) and Python except: ...', async () => {
+    await withTempRepo(
+      {
+        'src/promises.ts': [
+          'Promise.resolve(1).catch(() => {});',
+          'Promise.resolve(2).catch((err) => console.error(err));',
+          'Promise.resolve(3).catch(() => null);',
+        ].join('\n'),
+        'worker.py': [
+          'try:',
+          '    run()',
+          'except Exception:',
+          '    ...',
+        ].join('\n'),
+      },
+      async (dir) => {
+        const ctx = await buildScanContext(dir);
+        const findings = runRule('DAY2-REL-003', ctx);
+        expect(findings).toHaveLength(3);
+        expect(findings.map((f) => `${f.file}:${f.line}`).sort()).toEqual([
+          'src/promises.ts:1',
+          'src/promises.ts:3',
+          'worker.py:3',
+        ]);
+      },
+    );
+  });
 });
