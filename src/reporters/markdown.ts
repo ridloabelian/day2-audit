@@ -16,6 +16,18 @@ export function renderMarkdownReport(result: ScanResult): string {
     `- **Detected Stack:** ${stackSummary}`,
     `- **AI SDKs:** ${aiSummary}`,
     `- **Scan Duration:** ${result.durationMs}ms`,
+  ];
+
+  const suppressedCount = result.summary.suppressed ?? 0;
+  const baselinedCount = result.summary.baselined ?? 0;
+  if (suppressedCount > 0 || baselinedCount > 0) {
+    const parts: string[] = [];
+    if (suppressedCount > 0) parts.push(`${suppressedCount} inline`);
+    if (baselinedCount > 0) parts.push(`${baselinedCount} baselined`);
+    lines.push(`- **Suppressed / Baselined:** ${parts.join(', ')}`);
+  }
+
+  lines.push(
     '',
     '## Severity Summary',
     '',
@@ -30,7 +42,7 @@ export function renderMarkdownReport(result: ScanResult): string {
     '',
     '| Category | Score | Findings | Critical | High | Medium |',
     '| --- | ---: | ---: | ---: | ---: | ---: |',
-  ];
+  );
 
   for (const catId of CATEGORY_ORDER) {
     const cat = result.summary.byCategory[catId];

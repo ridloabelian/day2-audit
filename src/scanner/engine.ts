@@ -14,6 +14,7 @@ import type {
   Severity,
 } from '../types.js';
 import { SCHEMA_VERSION, TOOL_VERSION } from '../version.js';
+import { applyBaseline, computeFindingFingerprint, loadBaseline } from './baseline.js';
 import { walkRepository, type WalkOptions } from './file-walker.js';
 import { buildInlineIgnoreIndex, isFindingSuppressed } from './inline-ignore.js';
 
@@ -102,12 +103,33 @@ export async function scanRepository(
     }
   }
 
-  const normalizedFindings = unsuppressedFindings.map((finding) => {
+  const normalizedFindings: Finding[] = unsuppressedFindings.map((finding) => {
     const overridden = severityOverrides[finding.ruleId.toUpperCase()];
-    return overridden ? { ...finding, severity: overridden } : finding;
+    const updated = overridden ? { ...finding, severity: overridden } : { ...finding };
+    return {
+      ...updated,
+      fingerprint: computeFindingFingerprint(updated),
+    };
   });
 
-  const scored = scoreFindings(normalizedFindings, { suppressed: suppressedCount });
+  const rawBaselinePath = options.baselinePath ?? config.baseline;
+  let finalFindings = normalizedFindings;
+  let baselinedCount = 0;
+
+  if (rawBaselinePath) {
+    const resolvedBaseline = path.isAbsolute(rawBaselinePath)
+      ? rawBaselinePath
+      : path.resolve(absTarget, rawBaselinePath);
+    const baseline = await loadBaseline(resolvedBaseline);
+    const applied = applyBaseline(normalizedFindings, baseline);
+    finalFindings = applied.remaining;
+    baselinedCount = applied.baselinedCount;
+  }
+
+  const scored = scoreFindings(finalFindings, {
+    suppressed: suppressedCount,
+    baselined: baselinedCount,
+  });
   const durationMs = Math.max(1, Math.round(performance.now() - start));
 
   return {

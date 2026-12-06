@@ -68,6 +68,14 @@ export function renderTerminalReport(result: ScanResult): string {
   lines.push(
     `Findings: ${pc.red(pc.bold(`${result.summary.critical} CRITICAL`))}  ${pc.dim('•')}  ${pc.yellow(pc.bold(`${result.summary.high} HIGH`))}  ${pc.dim('•')}  ${pc.cyan(pc.bold(`${result.summary.medium} MEDIUM`))}  ${pc.dim(`(${result.summary.total} total)`)}`,
   );
+  const suppressedCount = result.summary.suppressed ?? 0;
+  const baselinedCount = result.summary.baselined ?? 0;
+  if (suppressedCount > 0 || baselinedCount > 0) {
+    const parts: string[] = [];
+    if (suppressedCount > 0) parts.push(`${suppressedCount} inline`);
+    if (baselinedCount > 0) parts.push(`${baselinedCount} baselined`);
+    lines.push(`${pc.dim(`Suppressed: ${parts.join('  •  ')}`)}`);
+  }
   lines.push('');
 
   lines.push(pc.bold('Category Scorecard'));
